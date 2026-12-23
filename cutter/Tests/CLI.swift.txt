@@ -1,0 +1,1 @@
+CommandLineMode.run(Array(CommandLine.arguments.dropFirst()))

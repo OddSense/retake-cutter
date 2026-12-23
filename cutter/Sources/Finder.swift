@@ -1,0 +1,509 @@
+import AVFoundation
+
+/// A piece of the recording to keep, exact to the frame. Seconds, counted like the recording's own frames.
+struct Keep {
+    var from: Double
+    var to: Double
+    /// The frame on screen at `from` can be older than that if the recorder skipped frames while nothing moved.
+    var firstFrame: Double
+    /// How the cut in front of this piece looks, or nil for the first piece.
+    var seam: Seam?
+}
+
+struct Seam {
+    /// Difference between the last frame before the cut and the first one after it.
+    let jump: Double
+    /// Difference between neighboring frames on either side of it, so what normal movement looks like here.
+    let movement: Double
+
+    var looksClean: Bool { jump <= max(movement * 2.5, 0) + 1.0 }
+}
+
+/// Matches the mod's notes with a recording.
+final class Finder {
+    private let recording: Recording
+    private let looker: Looker
+
+    init(_ recording: Recording) {
+        self.recording = recording
+        looker = Looker(recording: recording)
+    }
+
+    // MARK: When did the recording start?
+
+    /// The video file says roughly when it was made, but not to the frame. So this looks for the rewinds themselves:
+    /// the picture jumps at each one, and what comes up is a picture from earlier in the video, exactly as long before
+    /// as the notes say. Returns the shared clock's time at the video's zero.
+    func findStart(_ moments: [Moment], progress: @escaping (Double) -> Void) async throws -> Double {
+        let length = recording.end
+        for guess in await guesses() {
+            let here = moments.map { $0.moved(by: -guess) }
+            let rewinds = here.filter { $0.kind == .rewind && $0.shown > 0 && $0.shown < length }
+            guard !rewinds.isEmpty else { continue }
+            let slack = 4.0
+            var windows: [(Double, Double)] = []
+            var pairs: [(rewind: Moment, save: Moment?)] = []
+            for rewind in Finder.spread(rewinds, 6) {
+                let save = here.last { $0.kind == .save && $0.save == rewind.save && $0.time < rewind.time }
+                pairs.append((rewind, save.flatMap { $0.time > 0 ? $0 : nil }))
+                windows.append((rewind.shown - slack, rewind.time + slack))
+                if let save = pairs.last?.save { windows.append((save.time - slack, save.time + slack)) }
+            }
+            let merged = Finder.merge(windows)
+            var looks: [Look] = []
+            for (n, window) in merged.enumerated() {
+                looks += try looker.looks(from: window.0, to: window.1)
+                progress(0.5 * Double(n + 1) / Double(merged.count))
+            }
+            if let offset = Finder.bestOffset(pairs, looks, frame: recording.frameSeconds, within: slack - 0.2) { return guess - offset }
+        }
+        // The file's dates are no help, for example after sending it to another computer. Look through all of it.
+        let looks = try looker.looks(from: recording.start, to: recording.end, grid: Looker.coarse) { progress(0.5 + 0.5 * $0) }
+        if let start = Finder.searchEverything(moments, looks, frame: recording.frameSeconds, length: length) { return start }
+        throw CutterError.noRewinds
+    }
+
+    /// When the recording may have started, most trusted first.
+    private func guesses() async -> [Double] {
+        var starts: [Double] = []
+        let length = recording.end
+        func add(_ date: Date?) {
+            guard let time = date?.timeIntervalSince1970, time > 1_600_000_000 else { return }
+            // Some programs write down when they started, others when they finished.
+            starts += [time, time - length]
+        }
+        for item in (try? await recording.asset.load(.metadata)) ?? [] {
+            let name = item.identifier?.rawValue.lowercased() ?? ""
+            guard name.contains("creationdate") || name.contains("date") else { continue }
+            if let date = try? await item.load(.dateValue) { add(date) }
+            else if let text = try? await item.load(.stringValue) { add(ISO8601DateFormatter().date(from: text)) }
+        }
+        if let item = try? await recording.asset.load(.creationDate), let date = try? await item.load(.dateValue) { add(date) }
+        add(Finder.date(inName: recording.url.lastPathComponent))
+        let file = try? recording.url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        add(file?.creationDate)
+        add(file?.contentModificationDate)
+        var kept: [Double] = []
+        for start in starts where !kept.contains(where: { abs($0 - start) < 1.5 }) { kept.append(start) }
+        return kept
+    }
+
+    /// Recorders name files like "2026-12-22 16-15-38.mov" or "Screen Recording 2026-12-22 at 4.15.38 PM.mov".
+    static func date(inName name: String) -> Date? {
+        let clean = name.replacingOccurrences(of: "\u{202F}", with: " ")
+        guard let match = clean.firstMatch(of: /(\d{4})-(\d\d)-(\d\d)\D{1,6}(\d{1,2})[.:\-_](\d\d)[.:\-_](\d\d)\s*([AaPp][Mm])?/) else { return nil }
+        var parts = DateComponents()
+        (parts.year, parts.month, parts.day) = (Int(match.1), Int(match.2), Int(match.3))
+        var hour = Int(match.4) ?? 0
+        if let half = match.7?.lowercased() { hour = hour % 12 + (half == "pm" ? 12 : 0) }
+        (parts.hour, parts.minute, parts.second) = (hour, Int(match.5), Int(match.6))
+        return Calendar(identifier: .gregorian).date(from: parts)
+    }
+
+    private static func spread<T>(_ all: [T], _ count: Int) -> [T] {
+        all.count <= count ? all : (0..<count).map { all[$0 * (all.count - 1) / (count - 1)] }
+    }
+
+    private static func merge(_ windows: [(Double, Double)]) -> [(Double, Double)] {
+        var merged: [(Double, Double)] = []
+        for window in windows.sorted(by: { $0.0 < $1.0 }) {
+            if let last = merged.last, window.0 <= last.1 + 0.5 { merged[merged.count - 1].1 = max(last.1, window.1) } else { merged.append(window) }
+        }
+        return merged
+    }
+
+    /// How much each frame differs from the one before it. Frames from different windows aren't neighbors.
+    private static func jumps(_ looks: [Look]) -> [Double] {
+        looks.indices.map { i in looks[i].first || i == 0 ? 0 : looks[i].difference(looks[i - 1]) }
+    }
+
+    private static func bestOffset(_ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], frame: Double, within: Double) -> Double? {
+        let jumps = jumps(looks)
+        var tries: [Double] = []
+        for pair in pairs {
+            let near = looks.indices.filter { abs(looks[$0].time - pair.rewind.shown) <= within && jumps[$0] > 0.5 }
+            tries += near.sorted { jumps[$0] > jumps[$1] }.prefix(15).map { looks[$0].time - pair.rewind.shown }
+        }
+        return pick(tries, pairs, looks, jumps, frame)
+    }
+
+    static func searchEverything(_ moments: [Moment], _ looks: [Look], frame: Double, length: Double) -> Double? {
+        let jumps = jumps(looks)
+        let biggest = looks.indices.filter { jumps[$0] > 1 }.sorted { jumps[$0] > jumps[$1] }.prefix(150)
+        let rewinds = moments.filter { $0.kind == .rewind }
+        var best: (score: Double, start: Double)?
+        for first in rewinds {
+            for i in biggest {
+                let start = first.shown - looks[i].time
+                let from = rewinds.partitioningIndex { $0.shown >= start }, to = rewinds.partitioningIndex { $0.shown > start + length }
+                guard from < to else { continue }
+                let pairs = spread(Array(rewinds[from..<to]), 12).map { rewind in
+                    (rewind: rewind.moved(by: -start), save: moments.last { $0.kind == .save && $0.save == rewind.save && $0.time < rewind.time }
+                        .flatMap { $0.time > start ? $0.moved(by: -start) : nil })
+                }
+                if let score = score(0, pairs, looks, jumps, frame, strict: true), score > best?.score ?? 0 {
+                    best = (score, start - center(0, pairs, looks, jumps, frame))
+                }
+            }
+        }
+        return best?.start
+    }
+
+    private static func pick(_ tries: [Double], _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double) -> Double? {
+        var best: (score: Double, offset: Double)?
+        for offset in tries {
+            if let score = score(offset, pairs, looks, jumps, frame), score > best?.score ?? 0 { best = (score, offset) }
+        }
+        return best.map { center($0.offset, pairs, looks, jumps, frame) }
+    }
+
+    /// A rewind can happen anywhere between two frames, so a single one is up to a frame off. The middle of all of them
+    /// is closer.
+    private static func center(_ offset: Double, _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double) -> Double {
+        let found = pairs.compactMap { pair -> Double? in
+            guard let jump = comesUp(looks, jumps, near(looks, pair.rewind.shown + offset, frame * 2.6), pair.rewind.shown + offset, frame), jumps[jump] > 0.8 else { return nil }
+            return looks[jump].time - pair.rewind.shown
+        }.sorted()
+        return found.isEmpty ? offset : (found[found.count / 2] + found[(found.count - 1) / 2]) / 2
+    }
+
+    /// How well the notes fit with this offset, or nil if they don't.
+    private static func score(_ offset: Double, _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double, strict: Bool = false) -> Double? {
+        var total = 0.0, matched = 0, checked = 0, certain = 0, unseen = 0
+        for pair in pairs {
+            let around = near(looks, pair.rewind.shown + offset, frame * 2.6)
+            guard let jump = comesUp(looks, jumps, around, pair.rewind.shown + offset, frame) else { continue }
+            guard let save = pair.save else { continue }
+            // In a fast scene the first new picture can be a frame past the saved one, so a few on each side get a chance.
+            let saved = near(looks, save.time + offset + frame * 1.5, frame * 5)
+            let new = jump..<max(jump + 1, looks.partitioningIndex { $0.time > looks[jump].time + frame * 3.5 })
+            guard let closest = saved.map({ i in new.map { looks[i].difference(looks[$0]) }.min()! }).min() else { continue }
+            checked += 1
+            // The new picture has to be much closer to the saved moment than to the frame it replaced. And around it,
+            // the game stands still: on the old picture while rewinding, and on the new one while the key is held.
+            // Without that, anything sudden that happens the same way in both takes would fit too.
+            var steps: [Double] = []
+            for i in looks.partitioningIndex({ $0.time > pair.rewind.pressed + offset + frame * 1.6 })..<looks.count {
+                guard looks[i].time < pair.rewind.time + offset - frame * 1.6 else { break }
+                if abs(looks[i].time - pair.rewind.shown - offset) > frame * 1.6 { steps.append(jumps[i]) }
+            }
+            let restless = steps.isEmpty ? 0 : steps.reduce(0, +) / Double(steps.count)
+            let fit = max(0, 1 - closest / max(jumps[jump], 0.01)) * min(1, jumps[jump] / 2) / (1 + restless * 4)
+            total += fit
+            // Rewinding while nothing had moved looks like nothing at all, and says nothing either way.
+            if jumps[jump] <= 0.8 && closest <= 0.8 { unseen += 1 }
+            if jumps[jump] > 0.8 && closest < jumps[jump] * 0.5 && restless < jumps[jump] * 0.3 { matched += 1 }
+            if jumps[jump] > 2 && closest < jumps[jump] * 0.2 && restless < jumps[jump] * 0.05 { certain += 1 }
+        }
+// With no date to go by there are thousands of ways to line things up, and one lucky match means nothing.
+        if strict && (certain < 3 || certain * 5 < checked * 4 || total < Double(checked) * 0.75) { return nil }
+        return matched > 0 && matched * 3 >= (checked - unseen) * 2 ? total / Double(checked) + Double(matched) : nil
+    }
+
+    private static func near(_ looks: [Look], _ time: Double, _ reach: Double) -> Range<Int> {
+        let from = looks.partitioningIndex { $0.time >= time - reach }
+        return from..<max(from, looks.partitioningIndex { $0.time > time + reach })
+    }
+
+    /// Where the saved picture comes up: a jump right after the old picture stood still. In a fast scene every frame is
+    /// a jump, but only this one comes out of a standstill.
+    private static func comesUp(_ looks: [Look], _ jumps: [Double], _ around: Range<Int>, _ time: Double, _ frame: Double) -> Int? {
+        guard let biggest = around.max(by: { jumps[$0] < jumps[$1] }) else { return nil }
+        let sudden = around.filter { i in
+            i > 0 && jumps[i] > jumps[biggest] * 0.3 && (looks[i].time - looks[i - 1].time > frame * 1.8 || jumps[i - 1] < jumps[i] * 0.2)
+        }
+        return sudden.min { abs(looks[$0].time - time) < abs(looks[$1].time - time) } ?? biggest
+    }
+
+    // MARK: Exactly which frames?
+
+    /// `pieces` in video time.
+    func exact(_ pieces: [Piece], progress: (Double) -> Void) throws -> [Keep] {
+        let frame = recording.frameSeconds
+        var keeps: [Keep] = [Keep(from: recording.start, to: recording.end, firstFrame: recording.start)]
+        for (n, piece) in pieces.enumerated() {
+            defer { progress(Double(n + 1) / Double(pieces.count)) }
+            guard let rewind = piece.from else { continue }
+            let after = try looker.looks(from: rewind.shown - 0.35, to: rewind.time + 0.6)
+            guard !after.isEmpty else { throw CutterError.failed("The recording has a gap at a rewind.") }
+
+            // The frame where the saved picture comes up.
+            let around = Finder.near(after, rewind.shown, 0.12)
+            let jumps = Finder.jumps(after)
+            var up = Finder.comesUp(after, jumps, around, rewind.shown, frame) ?? 0
+            if around.isEmpty || jumps[up] < 0.5 {
+                // Nothing visibly changed, so the clock has to do.
+                up = max(0, after.partitioningIndex { $0.time >= rewind.shown - frame / 2 } - (around.isEmpty ? 1 : 0))
+            }
+            // While the key was held, the same picture stays up. The last of those frames is the sharpest.
+            let lastHeld = after.lastIndex { $0.time <= rewind.time - frame * 1.5 } ?? up
+            let held = rewind.time - rewind.shown > frame * 2.5
+            let still = after[held ? max(up, lastHeld) : up]
+
+            // The same moment, the first time around.
+            var match: (looks: [Look], last: Int)?
+            // Whether the first new picture is already past the saved one, so that it has to stay.
+            var alreadyPast = false
+            if let save = n > 0 ? pieces[n - 1].to : nil {
+                let before = try looker.looks(from: save.time - 0.6, to: save.time + 0.4)
+                guard !before.isEmpty else { throw CutterError.failed("The recording has a gap at a save.") }
+                let steps = Finder.jumps(before)
+                func runStart(_ i: Int) -> Int {
+                    var i = i
+                    while i > 0, steps[i] <= Finder.stillness(steps, i) || held && sharpens(i) { i -= 1 }
+                    return i
+                }
+                /// A held picture gets sharper over a few frames, which isn't movement: it comes no closer to the saved one.
+                func sharpens(_ i: Int) -> Bool {
+                    before[i - 1].time > save.time - frame * 3
+                        && before[i - 1].difference(still) - before[i].difference(still) <= Finder.stillness(steps, i)
+                }
+                let close = before.indices.filter { abs(before[$0].time - save.time) <= 0.25 }
+                // While standing still every frame fits, and then the clock decides.
+                func misfit(_ i: Int) -> Double { before[i].difference(still) + 0.012 * abs(before[i].time - save.time) / frame }
+                let nearest = max(0, before.partitioningIndex { $0.time > save.time - frame / 2 } - 1)
+                var last = close.min { misfit($0) < misfit($1) } ?? nearest
+                if held {
+                    last = runStart(last)
+                } else if let pause = Finder.pause(before, steps, around: save.time, frame: frame) {
+                    // Saving holds the picture for a few frames, and that shows wherever something moves. Without holding
+                    // the key, the new picture may already be past the saved one, so it can't tell as well.
+                    last = pause
+                    let gap = before[pause].difference(after[up])
+                    alreadyPast = gap > Finder.stillness(steps, pause) && (up + 1 >= after.count || gap > before[pause].difference(after[up + 1]) * 0.4)
+                } else if before[last].difference(after[up]) > max(0.5, Finder.movement(steps, last, 8, 8) * 0.6) {
+                    // Nothing looks like it, so it comes down to the clock.
+                    last = runStart(nearest)
+                    alreadyPast = true
+                } else {
+                    last = runStart(last)
+                    // Closer to what comes later in the new take than to its first picture: that's a step too far.
+                    let later = (up + 1..<max(up + 1, min(up + 4, after.count))).map { before[last].difference(after[$0]) }.min() ?? .infinity
+                    if last > 0, later < before[last].difference(after[up]) * 0.6, Finder.moving(steps, last) {
+                        last = runStart(last - 1)
+                        alreadyPast = true
+                    }
+                }
+                let sharp = last > 0 && Finder.moving(steps, last)
+                let shown = before[last].time
+                if save.time - shown <= frame * (sharp ? 4 : 1.5) {
+                    // One frame of the pause is enough, as the rest would look like a stutter.
+                    keeps[keeps.count - 1].to = shown + frame
+                } else {
+                    // It was really standing still for a while before the save, and that belongs in the video.
+                    last = max(last, before.partitioningIndex { $0.time > save.time - frame / 2 } - 1)
+                    keeps[keeps.count - 1].to = max(before[last].time + frame, save.time - frame / 2)
+                }
+                match = (before, last)
+            }
+
+            // The first frame that moves again.
+            let start = min(after.count - 1, after.partitioningIndex { $0.time > rewind.time })
+            let stillness = Finder.stillness(jumps, start, back: 0, ahead: 12)
+            var first = up
+            if held {
+                first = max(up, lastHeld)
+                // Movement may start very gently. A small step that's followed by another small one isn't noise, but one
+                // right before a big step is: the held picture getting its last bit of sharpness.
+                let noise = jumps[max(up + 1, lastHeld - 12)..<max(up + 1, lastHeld)].sorted()
+                let gentle = max(0.04, noise.isEmpty ? 0 : noise[noise.count / 2] * 3)
+                if let starts = after.indices.first(where: {
+                    abs(after[$0].time - rewind.time) <= frame * 1.6 && $0 > up && jumps[$0] > gentle
+                        && (jumps[$0] > 0.25 || $0 + 1 >= after.count || jumps[$0 + 1] > gentle && jumps[$0 + 1] < jumps[$0] * 5)
+                }) { first = starts }
+                else { while first < after.count, after[first].difference(still) <= stillness { first += 1 } }
+                let clear = first < after.count && after[first].time <= rewind.time + frame * 4 && Finder.moving(jumps, start, back: 0, ahead: 12)
+                if !clear { first = min(first, after.partitioningIndex { $0.time >= rewind.time - frame / 4 }) }
+            } else if !alreadyPast {
+                // Without holding the key, the first new picture is either the saved one again or already the next. The
+                // same moment filmed twice differs a little, but by much less than one frame of movement.
+                if let match {
+                    let steps = Finder.jumps(match.looks), i = match.last
+                    let step = min(steps[i], i + 1 < steps.count ? steps[i + 1] : steps[i])
+                    if match.looks[i].difference(after[up]) <= max(stillness, step * 0.4) { first += 1 }
+                } else {
+                    first += 1
+                }
+            }
+            var keep: Keep
+            if first < after.count && after[first].time <= rewind.time + frame * 4 {
+                keep = Keep(from: after[first].time, to: recording.end, firstFrame: after[first].time)
+            } else {
+                // Nothing moved for a while after it, so the recorder had nothing to add. Its last frame is still up.
+                let last = max(up, first - 1)
+                // Never earlier than the new picture itself, or the thrown away take would flash up for a frame.
+                keep = Keep(from: max(rewind.time, after[up].time), to: recording.end, firstFrame: after[last].time)
+            }
+
+            guard let match else {
+                keeps[keeps.count - 1] = keep
+                continue
+            }
+            let next = min(first, after.count - 1), before = match.looks
+            var movement = [match.last > 0 ? before[match.last].difference(before[match.last - 1]) : 0]
+            for i in next..<min(next + 3, after.count - 1) { movement.append(after[i + 1].difference(after[i])) }
+            for i in max(1, match.last - 2)..<max(1, match.last) { movement.append(before[i].difference(before[i - 1])) }
+            keep.seam = Seam(jump: before[match.last].difference(after[next]), movement: movement.max() ?? 0)
+            keeps.append(keep)
+        }
+        // Stopping the recording right after a rewind leaves nothing behind it.
+        while keeps.count > 1, keeps.last!.to - keeps.last!.from < frame * 1.5 { keeps.removeLast() }
+        return keeps
+    }
+
+    // MARK: The saves menu
+
+    /// Takes the saves menu out of what's kept. The world stands still while it's open, so the picture right after it
+    /// carries on from the one right before it.
+    func withoutMenus(_ keeps: [Keep], _ menus: [Menu], progress: (Double) -> Void) throws -> [Keep] {
+        let least = recording.frameSeconds * 1.5
+        // Closed and opened again right away: whatever was there in between is too short to be worth two cuts.
+        var apart: [Menu] = []
+        for menu in menus {
+            if let last = apart.last, menu.from < last.to + least * 2 { apart[apart.count - 1].to = max(last.to, menu.to) } else { apart.append(menu) }
+        }
+        let menus = apart
+        var rest: [Keep] = []
+        for (n, keep) in keeps.enumerated() {
+            var now = keep, closed = true
+            for (m, menu) in menus.enumerated() where menu.from < now.to - least && menu.to > now.from + least {
+                let before = menu.from > now.from + least, after = menu.to < now.to - least
+                let next = m + 1 < menus.count ? menus[m + 1].from : .infinity
+                let edges = try edges(of: menu, before: before, after: after, from: now.from, to: min(now.to, next))
+                if before {
+                    var part = now
+                    part.to = min(max(edges.to, part.from), part.to)
+                    rest.append(part)
+                }
+                closed = after
+                guard after else { break }
+                now.from = min(max(edges.from, now.from), now.to)
+                now.firstFrame = edges.firstFrame
+                now.seam = nil
+            }
+            if closed { rest.append(now) }
+            progress(Double(n + 1) / Double(keeps.count))
+        }
+        rest.removeAll { $0.to - $0.from < least }
+        if !rest.isEmpty { rest[0].seam = nil }
+        for n in rest.indices.dropFirst() where rest[n].seam == nil || !keeps.contains(where: { $0.to == rest[n - 1].to }) {
+            rest[n].seam = try seam(rest[n - 1], rest[n])
+        }
+        return rest
+    }
+
+    /// The last picture before the menu came up, and the first one after it was gone. `before` and `after` say which of
+    /// the two there are, and nothing outside of `from` and `to` counts.
+    private func edges(of menu: Menu, before: Bool, after: Bool, from: Double, to: Double) throws -> (to: Double, from: Double, firstFrame: Double) {
+        let frame = recording.frameSeconds
+        // The first time, the menu takes a moment to load, and until it's there the old picture stays up.
+        let reach = min(0.6, max(frame * 2, (min(menu.to, recording.end) - max(menu.from, from)) * 0.75))
+        let opening = before ? try looker.looks(from: max(from, menu.from - 0.35), to: min(menu.from + reach, recording.end)) : []
+        let closing = after ? try looker.looks(from: max(from, menu.to - min(0.35, reach)), to: min(to, menu.to + 0.6)) : []
+        let steps = [Finder.jumps(opening), Finder.jumps(closing)]
+        // `up` is the first picture with the menu, `down` the first one without it.
+        let up = opening.indices.filter { $0 > 0 && opening[$0].time > menu.from - frame * 3.5 }
+        let down = closing.indices.filter { $0 > 0 && closing[$0].time > menu.to - frame * 3.5 && closing[$0].time < menu.to + 0.4 }
+        // The menu itself stands still, which tells it from a scene so fast that every frame is a big jump. And with
+        // nothing else to go by, the clock decides.
+        func opens(_ i: Int, before end: Double = .infinity) -> Double {
+            let still = opening.indices.filter { $0 > i && opening[$0].time < min(opening[i].time + frame * 3.5, end - frame / 2) }
+            return steps[0][i] - still.reduce(0) { $0 + steps[0][$1] } - 0.01 * abs(opening[i].time - menu.from) / frame
+        }
+        func closes(_ i: Int, after start: Double) -> Double {
+            let still = closing.indices.filter { $0 < i && closing[$0].time > max(closing[i].time - frame * 3.5, start + frame / 2) }
+            return steps[1][i] - still.reduce(0) { $0 + steps[1][$1] } - 0.01 * abs(closing[i].time - menu.to) / frame
+        }
+        var best: (score: Double, up: Int?, down: Int?) = (0.5, nil, nil)
+        if before && after {
+            // Both are big jumps, and what's on either side of the menu is the same moment.
+            for i in up {
+                for j in down where opening[i].time < closing[j].time - frame / 2 {
+                    let score = opens(i, before: closing[j].time) + closes(j, after: opening[i].time) - 1.2 * opening[i - 1].difference(closing[j])
+                    if score > best.score { best = (score, i, j) }
+                }
+            }
+        } else if before, let biggest = up.map({ opens($0) }).max(), biggest > best.score {
+            // The run ends here, so losing a frame is fine, but the menu must never show.
+            best.up = up.first { opens($0) > biggest * 0.3 }
+        } else if after, let first = down.first {
+            // Nothing in a fast scene looks like the menu did, so it's whatever comes after the last picture that does.
+            let menu = closing[first - 1], away = closing[first...].map { $0.difference(menu) }.sorted()
+            if away[away.count / 2] > best.score { best.down = down.last { closing[$0].difference(menu) > away[away.count / 2] / 2 && closing[$0 - 1].difference(menu) <= away[away.count / 2] / 2 } }
+        }
+
+        // If it can't be told, the clock has to do. Better a frame too few than a glimpse of the menu.
+        var end = menu.from - frame / 4, start = menu.to + frame, firstFrame = start
+        if let i = best.up {
+            var last = i - 1
+            // The old picture staying up while the menu loads would look like a stutter.
+            let usual = Finder.movement(steps[0], max(0, opening.partitioningIndex { $0.time > menu.from - frame / 2 } - 1), 8, 0)
+            while last > 0, opening[last].time > menu.from - frame / 2, steps[0][last] <= Finder.stillness(movement: usual) { last -= 1 }
+            // If nothing moved for a while before that, the recorder may not have added a frame since.
+            end = min(opening[last + 1].time, max(opening[last].time + frame, opening[last].time < menu.from - frame * 2.5 ? menu.from : 0))
+        }
+        if let j = best.down {
+            start = closing[j].time
+            firstFrame = start
+        } else if after {
+            firstFrame = closing.last { $0.time <= start }?.time ?? start
+        }
+        return (end, start, firstFrame)
+    }
+
+    /// How a cut between two pieces looks.
+    private func seam(_ one: Keep, _ two: Keep) throws -> Seam {
+        let frame = recording.frameSeconds
+        let before = try looker.looks(from: max(one.from, one.to - frame * 3.5), to: one.to - frame * 0.4)
+        let after = try looker.looks(from: two.firstFrame + frame * 0.1, to: min(two.to, two.from + frame * 3.5))
+        guard let last = before.last, let first = after.first else { return Seam(jump: 0, movement: 0) }
+        return Seam(jump: last.difference(first), movement: (Finder.jumps(before) + Finder.jumps(after)).max() ?? 0)
+    }
+
+    /// Where the picture stood still for a save, if it can be told: the first frame of a short pause in a moving scene.
+    private static func pause(_ looks: [Look], _ steps: [Double], around time: Double, frame: Double) -> Int? {
+        var best: (length: Double, at: Int)?
+        for i in looks.indices where i > 0 && looks[i].time > time - frame * 2.3 && looks[i].time < time + frame * 0.8 {
+            guard moving(steps, i), steps[i] > stillness(steps, i) else { continue }
+            guard let end = looks.indices.first(where: { $0 > i && steps[$0] > stillness(steps, $0) }) else { continue }
+            let length = looks[end].time - looks[i].time
+            if length > frame * 1.6, length < frame * 7, length > best?.length ?? 0 { best = (length, i) }
+        }
+        return best?.at
+    }
+
+    /// How much the picture usually changes from one frame to the next around here.
+    private static func movement(_ steps: [Double], _ i: Int, _ back: Int, _ ahead: Int) -> Double {
+        let from = min(max(0, i - back), steps.count)
+        let around = steps[from..<max(from, min(steps.count, i + ahead + 1))].sorted()
+        return around.isEmpty ? 0 : around[around.count * 3 / 4]
+    }
+
+    /// Two frames closer than this show the same picture, and the rest is compression noise. There's more noise where
+    /// there's more movement, and in a slow scene a real step is tiny.
+    private static func stillness(_ steps: [Double], _ i: Int, back: Int = 8, ahead: Int = 8) -> Double {
+        // Somebody who's barely moving may be about to run, so the calmer side counts.
+        stillness(movement: back == 0 ? movement(steps, i, 0, ahead) : min(movement(steps, i - 1, back - 1, 0), movement(steps, i + 1, 0, ahead - 1)))
+    }
+
+    private static func stillness(movement: Double) -> Double {
+        min(max(0.5, movement * 0.1), max(0.04, movement * 0.3))
+    }
+
+    /// Whether enough moves here to tell a pause from the scene itself.
+    private static func moving(_ steps: [Double], _ i: Int, back: Int = 8, ahead: Int = 8) -> Bool {
+        movement(steps, i, back, ahead) > 0.15
+    }
+}
+
+extension RandomAccessCollection where Index == Int {
+    /// The first element for which `isAfter` holds, in a collection sorted so that all of those come last.
+    func partitioningIndex(_ isAfter: (Element) -> Bool) -> Int {
+        var low = startIndex, high = endIndex
+        while low < high {
+            let middle = (low + high) / 2
+            if isAfter(self[middle]) { high = middle } else { low = middle + 1 }
+        }
+        return low
+    }
+}

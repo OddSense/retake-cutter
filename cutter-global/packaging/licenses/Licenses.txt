@@ -1,0 +1,10 @@
+Retake Cutter comes with these:
+
+FFmpeg 8.1.2, with x264 and x265    GPL 3.0       https://ffmpeg.org
+  built by JavaCPP Presets                        https://github.com/bytedeco/javacpp-presets
+JavaCPP                             Apache 2.0    https://github.com/bytedeco/javacpp
+FlatLaf                             Apache 2.0    https://github.com/JFormDesigner/FlatLaf
+Gson                                Apache 2.0    https://github.com/google/gson
+JNA                                 Apache 2.0    https://github.com/java-native-access/jna
+Java (Eclipse Temurin 21)           GPL 2.0 with Classpath Exception
+                                                  https://adoptium.net (its own licenses are in the "legal" folder)

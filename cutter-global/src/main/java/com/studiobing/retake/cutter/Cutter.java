@@ -1,0 +1,132 @@
+package com.studiobing.retake.cutter;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
+import java.util.function.DoubleConsumer;
+
+/** The whole job, start to finish. */
+final class Cutter {
+    enum Step { SEARCHING, MATCHING, WRITING }
+
+    interface Progress {
+        void show(Step step, double part);
+    }
+
+    /** @param time where it is in the new video, in seconds */
+    record Cut(double time, Keep.Seam seam) {
+    }
+
+    /**
+     * @param startsLate the run goes back to a save from before the recording, so it starts partway in
+     */
+    record Result(Path file, double length, double recorded, List<Cut> cuts, boolean startsLate, List<Keep> keeps) {
+    }
+
+    /** Thrown out of the middle of the work when the window gets closed. */
+    private static final class Stopped extends RuntimeException {
+        Stopped() {
+            super(null, null, false, false);
+        }
+    }
+
+    private final Collection<Path> folders;
+    private final Path output;
+    private final boolean planOnly;
+    private volatile boolean stopped;
+
+    /**
+     * @param folders  where the mod's notes are
+     * @param output   where to put the video, or null for next to the recording
+     * @param planOnly only find the cuts, for testing
+     */
+    Cutter(Collection<Path> folders, Path output, boolean planOnly) {
+        this.folders = folders;
+        this.output = output;
+        this.planOnly = planOnly;
+    }
+
+    void stop() {
+        stopped = true;
+    }
+
+    /** Returns null if it was stopped. */
+    Result run(Path file, Progress progress) throws CutterException, IOException {
+        try {
+            return work(file.toAbsolutePath(), progress);
+        } catch (Stopped e) {
+            return null;
+        }
+    }
+
+    private Result work(Path file, Progress shown) throws CutterException, IOException {
+        Progress progress = (step, part) -> {
+            if (stopped) throw new Stopped();
+            shown.show(step, part);
+        };
+        progress.show(Step.SEARCHING, 0);
+        Takes notes = Takes.load(folders);
+        // The video comes first: telling somebody about missing notes is no help if they picked the wrong file.
+        Recording recording = new Recording(file);
+        if (notes.moments.stream().noneMatch(Moment::isRewind)) throw CutterException.noNotes();
+        List<Piece> pieces;
+        List<Keep> keeps;
+        try (Looker looker = new Looker(recording)) {
+            Finder finder = new Finder(recording, looker);
+            double start = finder.findStart(notes.moments, part(progress, Step.SEARCHING, 0, 1));
+            pieces = Takes.cleanRun(notes.moments.stream().map(m -> m.moved(-start)).toList(), recording.end);
+            keeps = finder.exact(pieces, part(progress, Step.MATCHING, 0, 0.7));
+            keeps = finder.withoutMenus(keeps, notes.menus.stream().map(m -> m.moved(-start)).toList(), part(progress, Step.MATCHING, 0.7, 0.3));
+        }
+
+        progress.show(Step.WRITING, 0);
+        Joiner joiner = new Joiner(recording, keeps);
+        Path result = output != null ? output.toAbsolutePath() : freeName(file);
+        if (!planOnly) {
+            // Under another name until it's done, so a video next to the recording is always a finished one.
+            Path draft = result.resolveSibling(result.getFileName() + ".part");
+            try {
+                joiner.write(draft, name(result).endsWith(".mov"), part(progress, Step.WRITING, 0, 1));
+                if (output == null) {
+                    result = freeName(file);
+                    Files.move(draft, result);
+                } else {
+                    Files.move(draft, result, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(draft);
+            }
+        }
+
+        double at = 0;
+        List<Cut> cuts = new ArrayList<>();
+        for (Keep keep : keeps) {
+            if (keep.seam != null) cuts.add(new Cut(at, keep.seam));
+            at += keep.to - keep.from;
+        }
+        return new Result(result, joiner.length(), recording.end - recording.start, cuts, pieces.getFirst().from() != null, keeps);
+    }
+
+    private static DoubleConsumer part(Progress progress, Step step, double from, double size) {
+        return part -> progress.show(step, from + part * size);
+    }
+
+    private static String name(Path file) {
+        return file.getFileName().toString().toLowerCase(Locale.ROOT);
+    }
+
+    /** Next to the recording, and never over a file that's already there. */
+    static Path freeName(Path file) {
+        String full = file.getFileName().toString(), type = name(file).endsWith(".mov") ? "mov" : "mp4";
+        String name = full.lastIndexOf('.') > 0 ? full.substring(0, full.lastIndexOf('.')) : full;
+        for (int n = 1; ; n++) {
+            Path free = file.resolveSibling(name + " (clean" + (n == 1 ? "" : " " + n) + ")." + type);
+            if (!Files.exists(free)) return free;
+        }
+    }
+}
