@@ -41,12 +41,16 @@ import AVFoundation
 
         // Frames.
         var wrong = 0, uneven = 0, n = 0, worst = 0.0
-        for (i, look) in made.enumerated() where i > 0 && abs(look.time - made[i - 1].time - 1 / f) > 0.0005 { uneven += 1 }
+        // Copied frames stay up for as long as in the recording, but always for a whole number of frames.
+        for look in made where abs(look.time * f - (look.time * f).rounded()) > 0.03 { uneven += 1 }
+        func shown(_ n: Int) -> Look { made[max(0, made.partitioningIndex { $0.time * f > Double(n) + 0.4 } - 1)] }
+        let length = Int((result.end * f).rounded())
         for piece in mine {
-            for i in piece.0..<piece.1 where n < made.count {
-                let here = made[n].difference(film(i))
+            for i in piece.0..<piece.1 where n < length {
+                let look = shown(n), here = look.difference(film(i))
                 worst = max(worst, here)
-                if [film(i - 1), film(i + 1)].contains(where: { made[n].difference($0) < here - 0.05 }) { wrong += 1 }
+                // The recorder's own times wobble, so a frame may come up one early or late when two are close together.
+                if here > 0.8, [film(i - 1), film(i + 1)].contains(where: { look.difference($0) < here - 0.05 }) { wrong += 1 }
                 n += 1
             }
         }
@@ -80,7 +84,7 @@ import AVFoundation
 
         let cuts = truth.count != mine.count ? "WRONG RUN (\(mine.count) pieces, not \(truth.count))"
             : off == 0 ? "PERFECT" : seen < 0.5 ? "invisible (\(off) off, seen \(String(format: "%.2f", seen)))" : "VISIBLE (\(off) off, seen \(String(format: "%.2f", seen)) at \(seenAt))"
-        let frames = wrong == 0 && uneven == 0 && made.count == n ? "all \(n) right" : "WRONG \(wrong) uneven \(uneven) count \(made.count)/\(n)"
+        let frames = wrong == 0 && uneven == 0 && length == n ? "all \(n) right" : "WRONG \(wrong) uneven \(uneven) count \(length)/\(n)"
         let flagged = (report["cuts"] as! [[String: Any]]).filter { !($0["clean"] as! Bool) }.count
         print("cuts \(truth.count - 1): \(cuts) | flagged \(flagged) | frames \(frames) (worst \(String(format: "%.2f", worst))) | sound off \(String(format: "%.1f%%", 100 * (noise / max(quiet, 1e-9)).squareRoot())), \(String(format: "%.1f", Double(farthest) / 48)) ms | took \(String(format: "%.1f", report["took"] as! Double)) s")
     }

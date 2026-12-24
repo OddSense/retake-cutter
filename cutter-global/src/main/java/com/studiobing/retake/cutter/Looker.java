@@ -5,7 +5,13 @@ import org.bytedeco.ffmpeg.avutil.AVPixFmtDescriptor;
 import org.bytedeco.javacpp.BytePointer;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.DoubleConsumer;
 
 import static org.bytedeco.ffmpeg.global.avutil.*;
@@ -25,6 +31,17 @@ final class Looker implements AutoCloseable {
     private byte[] band = new byte[0];
     private int[] sums = new int[0];
 
+    /** Stretches that are read before they're needed, a few side by side. */
+    private final Map<Stretch, Future<List<Look>>> ahead = new HashMap<>();
+    private final ExecutorService readers = Executors.newFixedThreadPool(3, work -> {
+        Thread thread = new Thread(work, "Reading ahead");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    record Stretch(double from, double to) {
+    }
+
     Looker(Recording recording) throws CutterException {
         this.recording = recording;
         media = new Media(recording.path);
@@ -32,7 +49,31 @@ final class Looker implements AutoCloseable {
         media.decode();
     }
 
+    /** Starts reading stretches that will be asked for next. */
+    void prepare(List<Stretch> stretches) {
+        for (Stretch stretch : stretches) {
+            ahead.computeIfAbsent(stretch, s -> readers.submit(() -> {
+                try (Looker other = new Looker(recording)) {
+                    return other.read(s.from, s.to);
+                }
+            }));
+        }
+    }
+
     List<Look> looks(double from, double to) throws CutterException {
+        Future<List<Look>> read = ahead.remove(new Stretch(from, to));
+        if (read == null) return read(from, to);
+        try {
+            return read.get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof CutterException known) throw known;
+            return read(from, to);
+        } catch (InterruptedException e) {
+            throw CutterException.failed("It was stopped.");
+        }
+    }
+
+    private List<Look> read(double from, double to) throws CutterException {
         return looks(from, to, FINE, part -> {
         });
     }
@@ -112,6 +153,9 @@ final class Looker implements AutoCloseable {
 
     @Override
     public void close() {
+        // Whatever is still waiting isn't needed anymore, and whatever is being read has to end before the file is let go.
+        ahead.values().forEach(read -> read.cancel(false));
+        readers.close();
         if (plain != null) plain.close();
         av_frame_free(before);
         media.close();

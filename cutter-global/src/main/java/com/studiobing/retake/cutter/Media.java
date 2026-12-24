@@ -90,8 +90,15 @@ final class Media implements AutoCloseable {
         for (double back = 0; ; back = back == 0 ? 1 : back * 4) {
             seek(time - back);
             waiting = frame() != null;
-            if (waiting && time(frame) <= time + 1e-6 || time - back <= start) return;
+            if (waiting && time(frame) <= time + 1e-6) return;
+            if (time - back <= start) break;
         }
+        // In some files (.ts) a jump to the start lands behind the first full picture. Reading from the first byte never does.
+        if (av_seek_frame(file, -1, 0, AVSEEK_FLAG_BYTE) < 0) seek(start);
+        if (decoder != null) avcodec_flush_buffers(decoder);
+        draining = false;
+        waiting = false;
+        waiting = frame() != null;
     }
 
     /** The track's next packet, or null at the end. Good until the next call. */

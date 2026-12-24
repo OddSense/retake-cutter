@@ -45,13 +45,13 @@ public final class Check {
                 } else if (what == 2) {
                     String name = "s" + saves.size();
                     // Between two numbers, right after the last one.
-                    moments.add(new Moment(false, name, 0, clock - 0.4, 0, 0));
+                    moments.add(new Moment(false, name, 0, clock - 0.4, 0, 0, 0));
                     saves.add(new Saved(name, new ArrayList<>(list)));
                     list.add(clock++);
                 } else if (!saves.isEmpty()) {
                     Saved save = dice.nextBoolean() ? saves.getLast() : saves.get(dice.nextInt(saves.size()));
                     clock += 1 + dice.nextInt(3);
-                    moments.add(new Moment(true, save.name, 0, clock - 0.6, 0, 0));
+                    moments.add(new Moment(true, save.name, 0, clock - 0.6, 0, 0, 0));
                     list = new ArrayList<>(save.list);
                     list.add(clock++);
                 }

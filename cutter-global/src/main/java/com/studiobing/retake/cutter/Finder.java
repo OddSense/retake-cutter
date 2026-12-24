@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.function.DoubleConsumer;
 import java.util.stream.IntStream;
 
+import com.studiobing.retake.cutter.Looker.Stretch;
+
 /** Matches the mod's notes with a recording. */
 final class Finder {
     private static final double NEVER = Double.POSITIVE_INFINITY;
@@ -37,37 +39,39 @@ final class Finder {
     private record Pair(Moment rewind, Moment save) {
     }
 
-    private record Window(double from, double to) {
-    }
-
     /**
      * The video file says roughly when it was made, but not to the frame. So this looks for the rewinds themselves: the
      * picture jumps at each one, and what comes up is a picture from earlier in the video, exactly as long before as the
      * notes say. Returns the shared clock's time at the video's zero.
      */
     double findStart(List<Moment> moments, DoubleConsumer progress) throws CutterException {
-        double length = recording.end, slack = 4;
-        for (double guess : Dates.guesses(recording)) {
-            List<Moment> here = moments.stream().map(m -> m.moved(-guess)).toList();
-            List<Moment> rewinds = here.stream().filter(m -> m.isRewind() && m.shown() > 0 && m.shown() < length).toList();
-            if (rewinds.isEmpty()) continue;
-            List<Window> windows = new ArrayList<>();
-            List<Pair> pairs = new ArrayList<>();
-            for (Moment rewind : spread(rewinds, 6)) {
-                Moment save = Takes.last(here, m -> m.isSaveOf(rewind));
-                if (save != null && save.time() <= 0) save = null;
-                pairs.add(new Pair(rewind, save));
-                windows.add(new Window(rewind.shown() - slack, rewind.time() + slack));
-                if (save != null) windows.add(new Window(save.time() - slack, save.time() + slack));
+        double length = recording.end;
+        // The date is mostly right to within a second, so a short look around each rewind is enough. That only counts if
+        // nearly all of them fit without a doubt. If not, it takes a longer look.
+        for (double slack : new double[]{1.2, 4}) {
+            for (double guess : Dates.guesses(recording)) {
+                List<Moment> here = moments.stream().map(m -> m.moved(-guess)).toList();
+                List<Moment> rewinds = here.stream().filter(m -> m.isRewind() && m.shown() > 0 && m.shown() < length).toList();
+                if (rewinds.isEmpty()) continue;
+                List<Stretch> windows = new ArrayList<>();
+                List<Pair> pairs = new ArrayList<>();
+                for (Moment rewind : spread(rewinds, 6)) {
+                    Moment save = Takes.last(here, m -> m.isSaveOf(rewind));
+                    if (save != null && save.time() <= 0) save = null;
+                    pairs.add(new Pair(rewind, save));
+                    windows.add(new Stretch(rewind.shown() - slack, rewind.time() + slack));
+                    if (save != null) windows.add(new Stretch(save.time() - slack, save.time() + slack));
+                }
+                List<Stretch> merged = merge(windows);
+                looker.prepare(merged);
+                List<Look> looks = new ArrayList<>();
+                for (int n = 0; n < merged.size(); n++) {
+                    looks.addAll(looker.looks(merged.get(n).from(), merged.get(n).to()));
+                    progress.accept(0.5 * (n + 1) / merged.size());
+                }
+                double offset = bestOffset(pairs, looks, slack - 0.2, slack < 4);
+                if (!Double.isNaN(offset)) return guess - offset;
             }
-            List<Window> merged = merge(windows);
-            List<Look> looks = new ArrayList<>();
-            for (int n = 0; n < merged.size(); n++) {
-                looks.addAll(looker.looks(merged.get(n).from, merged.get(n).to));
-                progress.accept(0.5 * (n + 1) / merged.size());
-            }
-            double offset = bestOffset(pairs, looks, slack - 0.2);
-            if (!Double.isNaN(offset)) return guess - offset;
         }
         // The file's dates are no help, for example after sending it to another computer. Look through all of it.
         List<Look> looks = looker.looks(recording.start, recording.end, Looker.COARSE, part -> progress.accept(0.5 + 0.5 * part));
@@ -83,12 +87,12 @@ final class Finder {
         return some;
     }
 
-    private static List<Window> merge(List<Window> windows) {
-        windows.sort(Comparator.comparingDouble(Window::from));
-        List<Window> merged = new ArrayList<>();
-        for (Window window : windows) {
-            Window last = merged.isEmpty() ? null : merged.getLast();
-            if (last != null && window.from <= last.to + 0.5) merged.set(merged.size() - 1, new Window(last.from, Math.max(last.to, window.to)));
+    private static List<Stretch> merge(List<Stretch> windows) {
+        windows.sort(Comparator.comparingDouble(Stretch::from));
+        List<Stretch> merged = new ArrayList<>();
+        for (Stretch window : windows) {
+            Stretch last = merged.isEmpty() ? null : merged.getLast();
+            if (last != null && window.from() <= last.to() + 0.5) merged.set(merged.size() - 1, new Stretch(last.from(), Math.max(last.to(), window.to())));
             else merged.add(window);
         }
         return merged;
@@ -101,19 +105,23 @@ final class Finder {
         return jumps;
     }
 
-    private double bestOffset(List<Pair> pairs, List<Look> looks, double within) {
+    private double bestOffset(List<Pair> pairs, List<Look> looks, double within, boolean strict) {
         double[] jumps = jumps(looks);
-        double best = 0, found = Double.NaN;
+        List<Double> tries = new ArrayList<>();
         for (Pair pair : pairs) {
-            double shown = pair.rewind.shown();
+            double shown = pair.rewind.shown(), pressed = pair.rewind.pressed();
             int[] biggest = IntStream.range(0, jumps.length).filter(i -> Math.abs(looks.get(i).time - shown) <= within && jumps[i] > 0.5).boxed()
                     .sorted((a, b) -> Double.compare(jumps[b], jumps[a])).limit(15).mapToInt(i -> i).toArray();
-            for (int i : biggest) {
-                double offset = looks.get(i).time - shown, score = score(offset, pairs, looks, jumps, frame, false);
-                if (score > best) {
-                    best = score;
-                    found = offset;
-                }
+            for (int i : biggest) tries.add(looks.get(i).time - shown);
+            // Or the picture came up while the recorder couldn't keep up, and only when it froze is certain.
+            for (int i : biggest) if (looks.get(i).time - looks.get(i - 1).time > shown - pressed + frame * 3) tries.add(looks.get(i - 1).time + frame / 2 - pressed);
+        }
+        double best = 0, found = Double.NaN;
+        for (double offset : tries) {
+            double score = score(offset, pairs, looks, jumps, frame, strict);
+            if (score > best) {
+                best = score;
+                found = offset;
             }
         }
         return Double.isNaN(found) ? found : center(found, pairs, looks, jumps, frame);
@@ -152,22 +160,57 @@ final class Finder {
      * closer.
      */
     private static double center(double offset, List<Pair> pairs, List<Look> looks, double[] jumps, double frame) {
-        double[] found = pairs.stream().mapToDouble(pair -> {
-            double shown = pair.rewind.shown();
-            int jump = comesUp(looks, jumps, near(looks, shown + offset, frame * 2.6), shown + offset, frame);
-            return jump < 0 || jumps[jump] <= 0.8 ? Double.NaN : looks.get(jump).time - shown;
-        }).filter(d -> !Double.isNaN(d)).sorted().toArray();
+        List<Double> sure = new ArrayList<>(), late = new ArrayList<>();
+        for (Pair pair : pairs) {
+            Arrival arrival = arrival(looks, jumps, pair.rewind, offset, frame);
+            if (arrival == null) continue;
+            if (!arrival.late) sure.add(looks.get(arrival.at).time - pair.rewind.shown());
+            else late.add(looks.get(arrival.at - 1).time + frame / 2 - pair.rewind.pressed());
+        }
+        double[] found = (sure.isEmpty() ? late : sure).stream().mapToDouble(d -> d).sorted().toArray();
         return found.length == 0 ? offset : (found[found.length / 2] + found[(found.length - 1) / 2]) / 2;
+    }
+
+    /** The first new picture of a rewind, and whether it's late because the recorder couldn't keep up. */
+    private record Arrival(int at, boolean late) {
+    }
+
+    private static Arrival arrival(List<Look> looks, double[] jumps, Moment rewind, double offset, double frame) {
+        double shown = rewind.shown() + offset;
+        Range around = near(looks, shown, frame * 2.6);
+        int jump = comesUp(looks, jumps, around, shown, frame), next = around.to;
+        if (jump >= 0 && jumps[jump] > 0.8) return new Arrival(jump, false);
+        if (next <= 0 || next >= looks.size() || looks.get(next).first || jumps[next] <= 0.8 || looks.get(next).time >= shown + 0.6) return null;
+        double froze = looks.get(next - 1).time;
+        if (froze >= shown - frame * 0.6 || Math.abs(froze + frame / 2 - rewind.pressed() - offset) > frame * 1.6) return null;
+        return new Arrival(next, true);
+    }
+
+    /**
+     * Whether the old picture froze long before the key was pressed, although a lot was moving. That happens with a menu
+     * open, but otherwise it's a sign of a wrong match, so it only decides between two that fit equally well.
+     */
+    private static boolean frozeEarly(List<Look> looks, double[] jumps, Moment rewind, double offset, double frame, int jump) {
+        int last = jump - 1;
+        while (last > 0 && jumps[last] <= stillness(movement(jumps, last - 1, 7, 0))) last--;
+        return last > 8 && looks.get(last).time < rewind.pressed() + offset - frame * 3 && movement(jumps, last, 8, 0) > 0.5;
     }
 
     /** How well the notes fit with this offset, or 0 if they don't. */
     private static double score(double offset, List<Pair> pairs, List<Look> looks, double[] jumps, double frame, boolean strict) {
         double total = 0;
-        int matched = 0, checked = 0, certain = 0, unseen = 0;
+        int matched = 0, checked = 0, certain = 0, unseen = 0, late = 0;
         for (Pair pair : pairs) {
             Moment rewind = pair.rewind;
             double shown = rewind.shown() + offset;
-            int jump = comesUp(looks, jumps, near(looks, shown, frame * 2.6), shown, frame);
+            Arrival arrival = arrival(looks, jumps, rewind, offset, frame);
+            if (arrival != null && arrival.late) {
+                // By now the picture has moved on from the saved one. But the old one froze right when the key was pressed,
+                // and that says as much if something was moving.
+                if (pair.save != null && movement(jumps, arrival.at - 1, 8, 0) > 0.5) late++;
+                continue;
+            }
+            int jump = arrival != null ? arrival.at : comesUp(looks, jumps, near(looks, shown, frame * 2.6), shown, frame);
             if (jump < 0 || pair.save == null) continue;
             // In a fast scene the first new picture can be a frame past the saved one, so a few on each side get a chance.
             Range saved = near(looks, pair.save.time() + offset + frame * 1.5, frame * 5);
@@ -187,15 +230,17 @@ final class Finder {
                 count++;
             }
             double restless = count == 0 ? 0 : steps / count, big = jumps[jump];
-            total += Math.max(0, 1 - closest / Math.max(big, 0.01)) * Math.min(1, big / 2) / (1 + restless * 4);
+            boolean early = arrival != null && frozeEarly(looks, jumps, rewind, offset, frame, jump);
+            total += Math.max(0, 1 - closest / Math.max(big, 0.01)) * Math.min(1, big / 2) / (1 + restless * 4) * (early ? 0.5 : 1);
             // Rewinding while nothing had moved looks like nothing at all, and says nothing either way.
             if (big <= 0.8 && closest <= 0.8) unseen++;
             if (big > 0.8 && closest < big * 0.5 && restless < big * 0.3) matched++;
-            if (big > 2 && closest < big * 0.2 && restless < big * 0.05) certain++;
+            if (!early && big > 2 && closest < big * 0.2 && restless < big * 0.05) certain++;
         }
         // With no date to go by there are thousands of ways to line things up, and one lucky match means nothing.
         if (strict && (certain < 3 || certain * 5 < checked * 4 || total < checked * 0.75)) return 0;
-        return matched > 0 && matched * 3 >= (checked - unseen) * 2 ? total / checked + matched : 0;
+        matched += late;
+        return matched > 0 && matched * 3 >= (checked + late - unseen) * 2 ? (total + 0.5 * late) / (checked + late) + matched : 0;
     }
 
     private static Range near(List<Look> looks, double time, double reach) {
@@ -226,6 +271,13 @@ final class Finder {
     List<Keep> exact(List<Piece> pieces, DoubleConsumer progress) throws CutterException {
         List<Keep> keeps = new ArrayList<>();
         keeps.add(new Keep(recording.start, recording.end, recording.start));
+        List<Stretch> needed = new ArrayList<>();
+        for (int n = 0; n < pieces.size(); n++) {
+            if (pieces.get(n).from() == null) continue;
+            needed.add(arriving(pieces.get(n).from()));
+            if (n > 0 && pieces.get(n - 1).to() != null) needed.add(leaving(pieces.get(n - 1).to()));
+        }
+        looker.prepare(needed);
         for (int n = 0; n < pieces.size(); n++) {
             if (pieces.get(n).from() != null) cut(keeps, pieces.get(n).from(), n > 0 ? pieces.get(n - 1).to() : null);
             progress.accept((n + 1.0) / pieces.size());
@@ -235,19 +287,34 @@ final class Finder {
         return keeps;
     }
 
+    /** What's looked at around a rewind. */
+    private static Stretch arriving(Moment rewind) {
+        return new Stretch(rewind.shown() - 0.35, rewind.time() + 1);
+    }
+
+    /** What's looked at around a save. */
+    private static Stretch leaving(Moment save) {
+        return new Stretch(save.time() - 0.6, save.time() + 0.4);
+    }
+
     /** Ends the last of {@code keeps} at the save, and adds one that starts after the rewind. */
     private void cut(List<Keep> keeps, Moment rewind, Moment save) throws CutterException {
-        List<Look> after = looker.looks(rewind.shown() - 0.35, rewind.time() + 0.6);
+        List<Look> after = looker.looks(arriving(rewind).from(), arriving(rewind).to());
         if (after.isEmpty()) throw CutterException.failed("The recording has a gap at a rewind.");
         int count = after.size();
 
         // The frame where the saved picture comes up.
-        Range around = near(after, rewind.shown(), 0.12);
+        // The old one stands still from the key press on, so whatever came up before that isn't it.
+        double early = Math.min(Math.max(rewind.shown() - frame * 2.6, rewind.pressed() + frame * 1.5), rewind.shown() - frame * 0.6);
+        Range around = new Range(Look.before(after, early), Look.after(after, rewind.shown() + 0.12));
         double[] jumps = jumps(after);
         int up = Math.max(0, comesUp(after, jumps, around, rewind.shown(), frame));
         if (around.isEmpty() || jumps[up] < 0.5) {
             // Nothing visibly changed, so the clock has to do.
             up = Math.min(count - 1, Math.max(0, Look.before(after, rewind.shown() - frame / 2) - (around.isEmpty() ? 1 : 0)));
+            // Unless the recorder has no frames for a while because it couldn't keep up. Then the frame still up is from the
+            // thrown away take, and the next one there is comes first.
+            if (around.isEmpty() && up + 1 < count && after.get(up).time < rewind.shown() - frame / 2 && jumps[up + 1] >= 0.5) up++;
         }
         // While the key was held, the same picture stays up. The last of those frames is the sharpest.
         int lastHeld = Look.after(after, rewind.time() - frame * 1.5) - 1;
@@ -321,7 +388,7 @@ final class Finder {
     }
 
     private Match match(Moment save, List<Look> after, int up, Look still, boolean held) throws CutterException {
-        List<Look> before = looker.looks(save.time() - 0.6, save.time() + 0.4);
+        List<Look> before = looker.looks(leaving(save).from(), leaving(save).to());
         if (before.isEmpty()) throw CutterException.failed("The recording has a gap at a save.");
         double[] steps = jumps(before);
         Look shown = after.get(up);
@@ -382,6 +449,53 @@ final class Finder {
             i--;
         }
         return i;
+    }
+
+    // ================================================================ saves nobody went back to
+
+    /**
+     * Copying the game takes a few frames, and the picture stands still for that long. The game's clock does too, so
+     * without those frames, nothing is left to see.
+     */
+    List<Keep> withoutPauses(List<Keep> keeps, List<Moment> moments) throws CutterException {
+        List<Moment> pauses = moments.stream().filter(m -> m.isSave() && keeps.stream().anyMatch(keep -> pausesIn(keep, m))).toList();
+        looker.prepare(pauses.stream().map(this::pausing).toList());
+        List<Keep> rest = new ArrayList<>();
+        for (Keep keep : keeps) {
+            Keep now = keep;
+            for (Moment save : pauses) {
+                if (!pausesIn(now, save)) continue;
+                List<Look> looks = looker.looks(pausing(save).from(), pausing(save).to());
+                double[] steps = jumps(looks);
+                int[] fresh = IntStream.range(1, Math.max(1, steps.length)).filter(i -> steps[i] > stillness(steps, i)).toArray();
+                // The two pictures that the pause is between: next to each other, but further apart than usual.
+                double most = 0, last = 0, next = 0;
+                for (int i = 1; i < fresh.length; i++) {
+                    double one = looks.get(fresh[i - 1]).time, two = looks.get(fresh[i]).time;
+                    double shared = Math.min(two, save.resumed() + frame) - Math.max(one, save.time() - frame);
+                    if (shared <= most) continue;
+                    most = shared;
+                    last = one;
+                    next = two;
+                }
+                if (most <= 0 || next - last <= frame * 1.5 || next - last >= save.resumed() - save.time() + frame * 4 || last <= now.from || next >= now.to) continue;
+                Keep part = now.copy();
+                part.to = last + frame;
+                rest.add(part);
+                now = new Keep(next, now.to, next);
+            }
+            rest.add(now);
+        }
+        for (int n = 1; n < rest.size(); n++) if (rest.get(n).seam == null) rest.get(n).seam = seam(rest.get(n - 1), rest.get(n));
+        return rest;
+    }
+
+    private boolean pausesIn(Keep keep, Moment save) {
+        return save.time() > keep.from + frame * 2 && save.resumed() < keep.to - frame * 3;
+    }
+
+    private Stretch pausing(Moment save) {
+        return new Stretch(save.time() - frame * 10, save.resumed() + frame * 10);
     }
 
     // ================================================================ the saves menu

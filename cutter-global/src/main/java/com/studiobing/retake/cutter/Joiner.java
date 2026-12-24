@@ -25,14 +25,15 @@ import static org.bytedeco.ffmpeg.global.avutil.*;
 
 /**
  * Writes the kept pieces as one video: every frame straight from the recording, on an even beat, with the sound of the
- * same stretches underneath.
+ * same stretches underneath. The frames are copied (see {@link Splicer}) if the recording allows it, and otherwise all of
+ * them are compressed anew.
  *
  * <p>Ordinary recordings become H.264, as that plays everywhere without installing anything. Only what H.264 can't hold,
  * more than 8 bits per color, becomes HEVC.
  */
 final class Joiner {
     /** @param start where it starts in the new video, and {@code frames} how many it lasts */
-    private record Part(Keep keep, int start, int frames) {
+    record Part(Keep keep, int start, int frames) {
     }
 
     private final Recording recording;
@@ -55,8 +56,42 @@ final class Joiner {
         return total * recording.frame;
     }
 
+    /** Where every cut is in the new video. */
+    List<Cutter.Cut> cuts() {
+        return parts.stream().filter(part -> part.keep.seam != null).map(part -> new Cutter.Cut(part.start * recording.frame, part.keep.seam)).toList();
+    }
+
     void write(Path to, boolean mov, DoubleConsumer progress) throws CutterException {
         if (total == 0) throw CutterException.failed("There's nothing left to keep.");
+        try {
+            copy(to, mov, progress);
+        } catch (CutterException e) {
+            if (Boolean.getBoolean("retake.log")) System.err.println("Not copied: " + e.getMessage());
+            compress(to, mov, progress);
+        }
+        progress.accept(1);
+    }
+
+    private void copy(Path to, boolean mov, DoubleConsumer progress) throws CutterException {
+        try (Splicer splicer = new Splicer(recording, parts, total); Output output = new Output(to, mov)) {
+            output.begin(splicer);
+            splicer.write(new Splicer.Sink() {
+                @Override
+                public void write(AVPacket packet, long shown, long stored, long lasts) throws CutterException {
+                    output.copied(packet, shown, stored, lasts);
+                }
+
+                @Override
+                public void reached(int frame) throws CutterException {
+                    output.soundUntil(frame * recording.frame);
+                    progress.accept((double) frame / total);
+                }
+            });
+            output.end();
+        }
+    }
+
+    private void compress(Path to, boolean mov, DoubleConsumer progress) throws CutterException {
         try (Output output = new Output(to, mov); PictureStream pictures = new PictureStream(recording)) {
             pictures.start(parts.getFirst().keep);
             output.begin(pictures.next());
@@ -71,7 +106,6 @@ final class Joiner {
             }
             output.end();
         }
-        progress.accept(1);
     }
 
     /** The file that's being written. */
@@ -156,6 +190,19 @@ final class Joiner {
             track.avg_frame_rate(video.framerate());
             avcodec_parameters_from_context(track.codecpar(), video);
             keepSideData();
+            open();
+        }
+
+        /** For copying: the track is the recording's own. */
+        void begin(Splicer splicer) throws CutterException {
+            track = avformat_new_stream(file, null);
+            splicer.describe(track.codecpar());
+            track.time_base(av_make_q(recording.speed.seconds(), recording.speed.frames() * Splicer.PARTS));
+            track.avg_frame_rate(av_make_q(recording.speed.frames(), recording.speed.seconds()));
+            open();
+        }
+
+        private void open() throws CutterException {
             for (int from : recording.sounds) sounds.add(new Sound(from));
             AVIOContext io = new AVIOContext(null);
             check(avio_open(io, Media.name(path), AVIO_FLAG_WRITE), "It can't be saved in this folder.");
@@ -238,12 +285,23 @@ final class Joiner {
             encode(video, frame, track);
         }
 
+        void copied(AVPacket from, long shown, long stored, long lasts) throws CutterException {
+            check(av_packet_ref(packet, from), "Out of memory.");
+            packet.pts(shown);
+            packet.dts(stored);
+            packet.duration(lasts);
+            av_packet_rescale_ts(packet, av_make_q(recording.speed.seconds(), recording.speed.frames() * Splicer.PARTS), track.time_base());
+            packet.stream_index(track.index());
+            packet.pos(-1);
+            check(av_interleaved_write_frame(file, packet), "It can't be saved.");
+        }
+
         void soundUntil(double time) throws CutterException {
             for (Sound sound : sounds) sound.until(time);
         }
 
         void end() throws CutterException {
-            encode(video, null, track);
+            if (video != null) encode(video, null, track);
             soundUntil(Double.POSITIVE_INFINITY);
             check(av_write_trailer(file), "It can't be saved.");
             AVIOContext io = file.pb();

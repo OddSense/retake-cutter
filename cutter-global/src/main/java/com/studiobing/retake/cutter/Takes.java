@@ -23,7 +23,7 @@ final class Takes {
     private static final class Line {
         String what, save;
         Integer number;
-        Long wall, nanos, shown, pressed;
+        Long wall, nanos, shown, pressed, resumed;
         Boolean open;
     }
 
@@ -87,7 +87,7 @@ final class Takes {
             boolean rewind = line.what.equals("rewind");
             if (!rewind && !line.what.equals("save") || line.save == null || line.number == null) continue;
             moments.add(new Moment(rewind, line.save, line.number, time, (line.shown == null ? line.nanos : line.shown) / 1e9 + start,
-                    (line.pressed == null ? line.nanos : line.pressed) / 1e9 + start));
+                    (line.pressed == null ? line.nanos : line.pressed) / 1e9 + start, line.resumed == null ? Double.POSITIVE_INFINITY : line.resumed / 1e9 + start));
         }
         if (!Double.isNaN(opened)) menus.add(new Menu(opened, Double.POSITIVE_INFINITY));
     }

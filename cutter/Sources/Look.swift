@@ -109,13 +109,58 @@ struct Recording {
     }
 }
 
+/// Stretches of a recording that are read before they're needed, several side by side.
+final class Ahead: @unchecked Sendable {
+    private var results: [String: Result<[Look], Error>] = [:]
+    private var waiting: Set<String> = []
+    private let state = NSCondition()
+    private let queue = OperationQueue()
+
+    init() { queue.maxConcurrentOperationCount = 4 }
+
+    private static func name(_ from: Double, _ to: Double) -> String { "\(from) \(to)" }
+
+    func start(_ stretches: [(Double, Double)], _ read: @escaping (Double, Double) throws -> [Look]) {
+        for (from, to) in stretches {
+            let name = Ahead.name(from, to)
+            guard state.withLock({ results[name] == nil && waiting.insert(name).inserted }) else { continue }
+            queue.addOperation {
+                let result = Result { try read(from, to) }
+                self.state.withLock {
+                    self.results[name] = result
+                    self.state.broadcast()
+                }
+            }
+        }
+    }
+
+    /// Nil if nobody asked for this stretch ahead of time.
+    func take(_ from: Double, _ to: Double) throws -> [Look]? {
+        let name = Ahead.name(from, to)
+        return try state.withLock {
+            guard waiting.contains(name) else { return nil }
+            while results[name] == nil { state.wait() }
+            waiting.remove(name)
+            return try results.removeValue(forKey: name)!.get()
+        }
+    }
+}
+
 /// Reads frames of a recording as `Look`s.
 struct Looker {
     static let fine = (160, 100), coarse = (40, 25)
 
     let recording: Recording
+    var ahead: Ahead?
+
+    /// Starts reading stretches that will be asked for next, a few at a time.
+    func prepare(_ stretches: [(Double, Double)]) {
+        let plain = Looker(recording: recording)
+        ahead?.start(stretches) { try plain.looks(from: $0, to: $1) }
+    }
 
     func looks(from: Double, to: Double, grid: (Int, Int) = Looker.fine, progress: ((Double) -> Void)? = nil) throws -> [Look] {
+        if progress == nil, let read = try ahead?.take(from, to) { return read }
         let from = max(from, recording.start), to = min(to, recording.end)
         guard to > from else { return [] }
         let reader = try AVAssetReader(asset: recording.asset)

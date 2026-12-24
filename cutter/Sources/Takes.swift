@@ -13,12 +13,16 @@ struct Moment {
     var shown: Double
     /// Rewinds only: when the key was pressed. The old picture stands still from here until `shown`.
     var pressed: Double
+    /// Saves only: when the game went on. Its own clock stood still in between. Nil if it's from before Retake 0.39.0,
+    /// where the clock went on.
+    var resumed: Double?
 
     func moved(by offset: Double) -> Moment {
         var m = self
         m.time += offset
         m.shown += offset
         m.pressed += offset
+        m.resumed = m.resumed.map { $0 + offset }
         return m
     }
 }
@@ -56,6 +60,7 @@ enum Takes {
         let nanos: Int64
         let shown: Int64?
         let pressed: Int64?
+        let resumed: Int64?
         let open: Bool?
     }
 
@@ -109,7 +114,8 @@ enum Takes {
             guard line.what == "save" || line.what == "rewind", let save = line.save, let number = line.number else { continue }
             notes.moments.append(Moment(kind: line.what == "save" ? .save : .rewind, save: save, number: number, time: time,
                                         shown: Double(line.shown ?? line.nanos) / 1e9 + start!,
-                                        pressed: Double(line.pressed ?? line.nanos) / 1e9 + start!))
+                                        pressed: Double(line.pressed ?? line.nanos) / 1e9 + start!,
+                                        resumed: line.resumed.map { Double($0) / 1e9 + start! }))
         }
         if let opened { notes.menus.append(Menu(from: opened, to: .infinity)) }
     }

@@ -5,7 +5,7 @@ import AVFoundation
 /// frames, a save remembers the spot, a rewind goes back to it. The expected result is what the game's own timeline
 /// holds at the end, and `Verify` compares the cutter's video with it frame by frame.
 ///
-/// MakeTest source from seconds seed folder [options: tap hold vfr cam big low30 still nodate quick menu dark]
+/// MakeTest source from seconds seed folder [options: tap hold vfr cam big low30 still nodate quick menu dark stall noted]
 let arguments = CommandLine.arguments
 let source = AVURLAsset(url: URL(fileURLWithPath: arguments[1]))
 let from = Double(arguments[2])!, seconds = Double(arguments[3])!
@@ -24,11 +24,13 @@ let every = 60 / fps
 let last = Int(seconds * 60) - 4
 
 // The script: which source frame is on screen in each frame of the recording, and whether sound plays under it.
-enum Bit { case play(Int), quiet(Int), menu(Int, Int) }
+/// `gone` is a frame the recorder missed because it couldn't keep up.
+enum Bit { case play(Int), quiet(Int), menu(Int, Int), gone(Int) }
 var recording: [Bit] = []
 var history: [(game: Int, at: Int)] = []
 var game = 0
 var moments: [(what: String, id: Int, at: Double, shown: Double, pressed: Double)] = []
+var resumed: [Int: Double] = [:]
 var saves: [(id: Int, game: Int, history: [(game: Int, at: Int)], at: Int)] = []
 let frame = 1.0 / Double(fps)
 
@@ -70,6 +72,12 @@ func save() {
     let id = saves.count + 1
     moments.append(("save", id, (Double(recording.count) - dice.pick(0.05...0.95)) * frame, 0, 0))
     saves.append((id, game, history, recording.count))
+    // The game's clock stands still for a noted pause, so those frames don't belong to the run.
+    if options.contains("noted") {
+        for _ in 0..<dice.pick(1...8) { show(.quiet(game)) }
+        resumed[id] = (Double(recording.count) - dice.pick(0.05...0.95)) * frame
+        return
+    }
     let hitch = options.contains("quick") ? 0 : dice.pick(1...2)
     for _ in 0..<hitch { history.append((game, recording.count)); show(.quiet(game)) }
 }
@@ -78,13 +86,16 @@ func rewind(_ save: (id: Int, game: Int, history: [(game: Int, at: Int)], at: In
     var old = Bit.quiet(game)
     if options.contains("menu") && dice.pick(0...2) == 0 { menu(1); old = recording.last! }
     let pressed = (Double(recording.count) - dice.pick(0.05...0.95)) * frame
-    for _ in 0..<dice.pick(3...30) { show(old) }
+    let stall = options.contains("stall") && dice.pick(0...2) > 0
+    for n in 0..<dice.pick(3...30) { show(stall && n > 0 ? .gone(game) : old) }
     let shown = (Double(recording.count) - dice.pick(0.05...0.95)) * frame
     let held = options.contains("tap") ? 0 : options.contains("hold") ? dice.pick(15...70) : dice.pick(0...2) == 0 ? 0 : dice.pick(10...60)
     game = save.game
     history = save.history
     for _ in 0..<held { show(.quiet(game)) }
     moments.append(("rewind", save.id, held == 0 ? shown : (Double(recording.count) - dice.pick(0.05...0.95)) * frame, shown, pressed))
+    // The game goes on, and the recorder catches up a bit later.
+    if stall && held == 0 { for _ in 0..<dice.pick(1...20) { game += every; show(.gone(game)) } }
 }
 
 func some(_ least: Double, _ most: Double) -> Int { Int(dice.pick(least...most) * Double(fps)) }
@@ -120,7 +131,7 @@ notes += "{\"what\":\"save\",\"save\":\"old\",\"number\":90,\"wall\":\(micros(-5
 notes += "{\"what\":\"rewind\",\"save\":\"old\",\"number\":90,\"wall\":\(micros(-40)),\"nanos\":\(nanos(-40)),\"pressed\":\(nanos(-40.2)),\"shown\":\(nanos(-40))}\n"
 for m in moments {
     notes += "{\"what\":\"\(m.what)\",\"save\":\"\(arguments[4])s\(m.id)\",\"number\":\(m.id),\"wall\":\(micros(m.at)),\"nanos\":\(nanos(m.at))"
-    notes += m.what == "rewind" ? ",\"pressed\":\(nanos(m.pressed)),\"shown\":\(nanos(m.shown))}\n" : "}\n"
+    notes += m.what == "rewind" ? ",\"pressed\":\(nanos(m.pressed)),\"shown\":\(nanos(m.shown))}\n" : (resumed[m.id].map { ",\"resumed\":\(nanos($0))" } ?? "") + "}\n"
 }
 for m in menus { notes += "{\"what\":\"menu\",\"open\":\(m.open),\"wall\":\(micros(m.at)),\"nanos\":\(nanos(m.at))}\n" }
 notes += "{\"what\":\"rewind\",\"save\":\"old\",\"number\":90,\"wall\":\(micros(4000)),\"nanos\":\(nanos(4000)),\"pressed\":\(nanos(3999.8)),\"shown\":\(nanos(4000))}\n"
@@ -167,7 +178,10 @@ Task {
         while audio.isReadyForMoreMediaData {
             guard a < recording.count else { audio.markAsFinished(); finished.leave(); return }
             var piece = [Float](repeating: 0, count: perFrame * 2)
-            if case .play(let g) = recording[a] {
+            var heard: Int?
+            if case .play(let g) = recording[a] { heard = g }
+            if case .gone(let g) = recording[a] { heard = g }
+            if let g = heard {
                 let start = g * 800 * 2
                 for i in 0..<perFrame * 2 where start + i < samples.count { piece[i] = samples[start + i] }
             }
@@ -187,6 +201,7 @@ Task {
         switch bit {
         case .play(let x), .quiet(let x): g = x
         case .menu(let x, let l): (g, look) = (x, l)
+        case .gone: continue
         }
         if g != at {
             if g < at || g > at + 30 || reader == nil {

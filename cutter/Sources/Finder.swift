@@ -26,7 +26,7 @@ final class Finder {
 
     init(_ recording: Recording) {
         self.recording = recording
-        looker = Looker(recording: recording)
+        looker = Looker(recording: recording, ahead: Ahead())
     }
 
     // MARK: When did the recording start?
@@ -36,26 +36,30 @@ final class Finder {
     /// as the notes say. Returns the shared clock's time at the video's zero.
     func findStart(_ moments: [Moment], progress: @escaping (Double) -> Void) async throws -> Double {
         let length = recording.end
-        for guess in await guesses() {
-            let here = moments.map { $0.moved(by: -guess) }
-            let rewinds = here.filter { $0.kind == .rewind && $0.shown > 0 && $0.shown < length }
-            guard !rewinds.isEmpty else { continue }
-            let slack = 4.0
-            var windows: [(Double, Double)] = []
-            var pairs: [(rewind: Moment, save: Moment?)] = []
-            for rewind in Finder.spread(rewinds, 6) {
-                let save = here.last { $0.kind == .save && $0.save == rewind.save && $0.time < rewind.time }
-                pairs.append((rewind, save.flatMap { $0.time > 0 ? $0 : nil }))
-                windows.append((rewind.shown - slack, rewind.time + slack))
-                if let save = pairs.last?.save { windows.append((save.time - slack, save.time + slack)) }
+        // The date is mostly right to within a second, so a short look around each rewind is enough. That only counts if
+        // nearly all of them fit without a doubt. If not, it takes a longer look.
+        for slack in [1.2, 4.0] {
+            for guess in await guesses() {
+                let here = moments.map { $0.moved(by: -guess) }
+                let rewinds = here.filter { $0.kind == .rewind && $0.shown > 0 && $0.shown < length }
+                guard !rewinds.isEmpty else { continue }
+                var windows: [(Double, Double)] = []
+                var pairs: [(rewind: Moment, save: Moment?)] = []
+                for rewind in Finder.spread(rewinds, 6) {
+                    let save = here.last { $0.kind == .save && $0.save == rewind.save && $0.time < rewind.time }
+                    pairs.append((rewind, save.flatMap { $0.time > 0 ? $0 : nil }))
+                    windows.append((rewind.shown - slack, rewind.time + slack))
+                    if let save = pairs.last?.save { windows.append((save.time - slack, save.time + slack)) }
+                }
+                let merged = Finder.merge(windows)
+                var looks: [Look] = []
+                looker.prepare(merged)
+                for (n, window) in merged.enumerated() {
+                    looks += try looker.looks(from: window.0, to: window.1)
+                    progress(0.5 * Double(n + 1) / Double(merged.count))
+                }
+                if let offset = Finder.bestOffset(pairs, looks, frame: recording.frameSeconds, within: slack - 0.2, strict: slack < 4) { return guess - offset }
             }
-            let merged = Finder.merge(windows)
-            var looks: [Look] = []
-            for (n, window) in merged.enumerated() {
-                looks += try looker.looks(from: window.0, to: window.1)
-                progress(0.5 * Double(n + 1) / Double(merged.count))
-            }
-            if let offset = Finder.bestOffset(pairs, looks, frame: recording.frameSeconds, within: slack - 0.2) { return guess - offset }
         }
         // The file's dates are no help, for example after sending it to another computer. Look through all of it.
         let looks = try looker.looks(from: recording.start, to: recording.end, grid: Looker.coarse) { progress(0.5 + 0.5 * $0) }
@@ -117,14 +121,18 @@ final class Finder {
         looks.indices.map { i in looks[i].first || i == 0 ? 0 : looks[i].difference(looks[i - 1]) }
     }
 
-    private static func bestOffset(_ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], frame: Double, within: Double) -> Double? {
+    private static func bestOffset(_ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], frame: Double, within: Double, strict: Bool) -> Double? {
         let jumps = jumps(looks)
         var tries: [Double] = []
         for pair in pairs {
             let near = looks.indices.filter { abs(looks[$0].time - pair.rewind.shown) <= within && jumps[$0] > 0.5 }
-            tries += near.sorted { jumps[$0] > jumps[$1] }.prefix(15).map { looks[$0].time - pair.rewind.shown }
+            let biggest = near.sorted { jumps[$0] > jumps[$1] }.prefix(15)
+            tries += biggest.map { looks[$0].time - pair.rewind.shown }
+            // Or the picture came up while the recorder couldn't keep up, and only when it froze is certain.
+            tries += biggest.filter { looks[$0].time - looks[$0 - 1].time > pair.rewind.shown - pair.rewind.pressed + frame * 3 }
+                .map { looks[$0 - 1].time + frame / 2 - pair.rewind.pressed }
         }
-        return pick(tries, pairs, looks, jumps, frame)
+        return pick(tries, pairs, looks, jumps, frame, strict)
     }
 
     static func searchEverything(_ moments: [Moment], _ looks: [Look], frame: Double, length: Double) -> Double? {
@@ -149,10 +157,10 @@ final class Finder {
         return best?.start
     }
 
-    private static func pick(_ tries: [Double], _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double) -> Double? {
+    private static func pick(_ tries: [Double], _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double, _ strict: Bool) -> Double? {
         var best: (score: Double, offset: Double)?
         for offset in tries {
-            if let score = score(offset, pairs, looks, jumps, frame), score > best?.score ?? 0 { best = (score, offset) }
+            if let score = score(offset, pairs, looks, jumps, frame, strict: strict), score > best?.score ?? 0 { best = (score, offset) }
         }
         return best.map { center($0.offset, pairs, looks, jumps, frame) }
     }
@@ -160,19 +168,46 @@ final class Finder {
     /// A rewind can happen anywhere between two frames, so a single one is up to a frame off. The middle of all of them
     /// is closer.
     private static func center(_ offset: Double, _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double) -> Double {
-        let found = pairs.compactMap { pair -> Double? in
-            guard let jump = comesUp(looks, jumps, near(looks, pair.rewind.shown + offset, frame * 2.6), pair.rewind.shown + offset, frame), jumps[jump] > 0.8 else { return nil }
-            return looks[jump].time - pair.rewind.shown
-        }.sorted()
-        return found.isEmpty ? offset : (found[found.count / 2] + found[(found.count - 1) / 2]) / 2
+        func middle(_ all: [Double]) -> Double? {
+            let all = all.sorted()
+            return all.isEmpty ? nil : (all[all.count / 2] + all[(all.count - 1) / 2]) / 2
+        }
+        let found = pairs.compactMap { pair in arrival(looks, jumps, pair.rewind, offset, frame).map { (at: $0.at, late: $0.late, rewind: pair.rewind) } }
+        return middle(found.filter { !$0.late }.map { looks[$0.at].time - $0.rewind.shown })
+            ?? middle(found.map { looks[$0.at - 1].time + frame / 2 - $0.rewind.pressed }) ?? offset
+    }
+
+    /// The first new picture of a rewind, and whether it's late because the recorder couldn't keep up.
+    private static func arrival(_ looks: [Look], _ jumps: [Double], _ rewind: Moment, _ offset: Double, _ frame: Double) -> (at: Int, late: Bool)? {
+        let shown = rewind.shown + offset, around = near(looks, shown, frame * 2.6)
+        if let jump = comesUp(looks, jumps, around, shown, frame), jumps[jump] > 0.8 { return (jump, false) }
+        let next = around.upperBound
+        guard next > 0, next < looks.count, !looks[next].first, jumps[next] > 0.8, looks[next].time < shown + 0.6,
+              looks[next - 1].time < shown - frame * 0.6, abs(looks[next - 1].time + frame / 2 - rewind.pressed - offset) <= frame * 1.6 else { return nil }
+        return (next, true)
+    }
+
+    /// Whether the old picture froze long before the key was pressed, although a lot was moving. That happens with a menu
+    /// open, but otherwise it's a sign of a wrong match, so it only decides between two that fit equally well.
+    private static func frozeEarly(_ looks: [Look], _ jumps: [Double], _ rewind: Moment, _ offset: Double, _ frame: Double, at jump: Int) -> Bool {
+        var last = jump - 1
+        while last > 0, jumps[last] <= stillness(jumps, last, back: 8, ahead: 0) { last -= 1 }
+        return last > 8 && looks[last].time < rewind.pressed + offset - frame * 3 && movement(jumps, last, 8, 0) > 0.5
     }
 
     /// How well the notes fit with this offset, or nil if they don't.
     private static func score(_ offset: Double, _ pairs: [(rewind: Moment, save: Moment?)], _ looks: [Look], _ jumps: [Double], _ frame: Double, strict: Bool = false) -> Double? {
-        var total = 0.0, matched = 0, checked = 0, certain = 0, unseen = 0
+        var total = 0.0, matched = 0, checked = 0, certain = 0, unseen = 0, late = 0
         for pair in pairs {
             let around = near(looks, pair.rewind.shown + offset, frame * 2.6)
-            guard let jump = comesUp(looks, jumps, around, pair.rewind.shown + offset, frame) else { continue }
+            let arrived = arrival(looks, jumps, pair.rewind, offset, frame)
+            if let arrived, arrived.late {
+                // By now the picture has moved on from the saved one. But the old one froze right when the key was pressed,
+                // and that says as much if something was moving.
+                if pair.save != nil, movement(jumps, arrived.at - 1, 8, 0) > 0.5 { late += 1 }
+                continue
+            }
+            guard let jump = arrived?.at ?? comesUp(looks, jumps, around, pair.rewind.shown + offset, frame) else { continue }
             guard let save = pair.save else { continue }
             // In a fast scene the first new picture can be a frame past the saved one, so a few on each side get a chance.
             let saved = near(looks, save.time + offset + frame * 1.5, frame * 5)
@@ -188,16 +223,18 @@ final class Finder {
                 if abs(looks[i].time - pair.rewind.shown - offset) > frame * 1.6 { steps.append(jumps[i]) }
             }
             let restless = steps.isEmpty ? 0 : steps.reduce(0, +) / Double(steps.count)
-            let fit = max(0, 1 - closest / max(jumps[jump], 0.01)) * min(1, jumps[jump] / 2) / (1 + restless * 4)
+            let early = arrived != nil && frozeEarly(looks, jumps, pair.rewind, offset, frame, at: jump)
+            let fit = max(0, 1 - closest / max(jumps[jump], 0.01)) * min(1, jumps[jump] / 2) / (1 + restless * 4) * (early ? 0.5 : 1)
             total += fit
             // Rewinding while nothing had moved looks like nothing at all, and says nothing either way.
             if jumps[jump] <= 0.8 && closest <= 0.8 { unseen += 1 }
             if jumps[jump] > 0.8 && closest < jumps[jump] * 0.5 && restless < jumps[jump] * 0.3 { matched += 1 }
-            if jumps[jump] > 2 && closest < jumps[jump] * 0.2 && restless < jumps[jump] * 0.05 { certain += 1 }
+            if !early && jumps[jump] > 2 && closest < jumps[jump] * 0.2 && restless < jumps[jump] * 0.05 { certain += 1 }
         }
 // With no date to go by there are thousands of ways to line things up, and one lucky match means nothing.
         if strict && (certain < 3 || certain * 5 < checked * 4 || total < Double(checked) * 0.75) { return nil }
-        return matched > 0 && matched * 3 >= (checked - unseen) * 2 ? total / Double(checked) + Double(matched) : nil
+        matched += late
+        return matched > 0 && matched * 3 >= (checked + late - unseen) * 2 ? (total + 0.5 * Double(late)) / Double(checked + late) + Double(matched) : nil
     }
 
     private static func near(_ looks: [Look], _ time: Double, _ reach: Double) -> Range<Int> {
@@ -221,19 +258,27 @@ final class Finder {
     func exact(_ pieces: [Piece], progress: (Double) -> Void) throws -> [Keep] {
         let frame = recording.frameSeconds
         var keeps: [Keep] = [Keep(from: recording.start, to: recording.end, firstFrame: recording.start)]
+        func arriving(_ rewind: Moment) -> (Double, Double) { (rewind.shown - 0.35, rewind.time + 1) }
+        func leaving(_ save: Moment) -> (Double, Double) { (save.time - 0.6, save.time + 0.4) }
+        looker.prepare(pieces.enumerated().flatMap { n, piece in piece.from.map { [arriving($0)] + (n > 0 ? pieces[n - 1].to.map { [leaving($0)] } ?? [] : []) } ?? [] })
         for (n, piece) in pieces.enumerated() {
             defer { progress(Double(n + 1) / Double(pieces.count)) }
             guard let rewind = piece.from else { continue }
-            let after = try looker.looks(from: rewind.shown - 0.35, to: rewind.time + 0.6)
+            let after = try looker.looks(from: arriving(rewind).0, to: arriving(rewind).1)
             guard !after.isEmpty else { throw CutterError.failed("The recording has a gap at a rewind.") }
 
             // The frame where the saved picture comes up.
-            let around = Finder.near(after, rewind.shown, 0.12)
+            // The old one stands still from the key press on, so whatever came up before that isn't it.
+            let early = min(max(rewind.shown - frame * 2.6, rewind.pressed + frame * 1.5), rewind.shown - frame * 0.6)
+            let around = after.partitioningIndex { $0.time >= early }..<after.partitioningIndex { $0.time > rewind.shown + 0.12 }
             let jumps = Finder.jumps(after)
             var up = Finder.comesUp(after, jumps, around, rewind.shown, frame) ?? 0
             if around.isEmpty || jumps[up] < 0.5 {
                 // Nothing visibly changed, so the clock has to do.
                 up = max(0, after.partitioningIndex { $0.time >= rewind.shown - frame / 2 } - (around.isEmpty ? 1 : 0))
+                // Unless the recorder has no frames for a while because it couldn't keep up. Then the frame still up is
+                // from the thrown away take, and the next one there is comes first.
+                if around.isEmpty, up + 1 < after.count, after[up].time < rewind.shown - frame / 2, jumps[up + 1] >= 0.5 { up += 1 }
             }
             // While the key was held, the same picture stays up. The last of those frames is the sharpest.
             let lastHeld = after.lastIndex { $0.time <= rewind.time - frame * 1.5 } ?? up
@@ -245,7 +290,7 @@ final class Finder {
             // Whether the first new picture is already past the saved one, so that it has to stay.
             var alreadyPast = false
             if let save = n > 0 ? pieces[n - 1].to : nil {
-                let before = try looker.looks(from: save.time - 0.6, to: save.time + 0.4)
+                let before = try looker.looks(from: leaving(save).0, to: leaving(save).1)
                 guard !before.isEmpty else { throw CutterError.failed("The recording has a gap at a save.") }
                 let steps = Finder.jumps(before)
                 func runStart(_ i: Int) -> Int {
@@ -349,6 +394,40 @@ final class Finder {
         // Stopping the recording right after a rewind leaves nothing behind it.
         while keeps.count > 1, keeps.last!.to - keeps.last!.from < frame * 1.5 { keeps.removeLast() }
         return keeps
+    }
+
+    // MARK: Saves nobody went back to
+
+    /// Copying the game takes a few frames, and the picture stands still for that long. The game's clock does too, so
+    /// without those frames, nothing is left to see.
+    func withoutPauses(_ keeps: [Keep], _ moments: [Moment]) throws -> [Keep] {
+        let frame = recording.frameSeconds
+        let pauses = moments.filter { save in
+            save.kind == .save && keeps.contains { save.time > $0.from + frame * 2 && (save.resumed ?? .infinity) < $0.to - frame * 3 }
+        }
+        func window(_ save: Moment) -> (Double, Double) { (save.time - frame * 10, save.resumed! + frame * 10) }
+        looker.prepare(pauses.map(window))
+        var rest: [Keep] = []
+        for keep in keeps {
+            var now = keep
+            for save in pauses where save.time > now.from + frame * 2 && save.resumed! < now.to - frame * 3 {
+                let around = window(save)
+                let looks = try looker.looks(from: around.0, to: around.1), steps = Finder.jumps(looks)
+                let new = looks.indices.filter { $0 > 0 && steps[$0] > Finder.stillness(steps, $0) }
+                // The two pictures that the pause is between: next to each other, but further apart than usual.
+                let gaps = zip(new, new.dropFirst()).map { (last: looks[$0].time, next: looks[$1].time) }
+                func shared(_ gap: (last: Double, next: Double)) -> Double { min(gap.next, save.resumed! + frame) - max(gap.last, save.time - frame) }
+                guard let pause = gaps.max(by: { shared($0) < shared($1) }), pause.next - pause.last > frame * 1.5, shared(pause) > 0,
+                      pause.next - pause.last < save.resumed! - save.time + frame * 4, pause.last > now.from, pause.next < now.to else { continue }
+                var part = now
+                part.to = pause.last + frame
+                rest.append(part)
+                now = Keep(from: pause.next, to: now.to, firstFrame: pause.next, seam: nil)
+            }
+            rest.append(now)
+        }
+        for n in rest.indices.dropFirst() where rest[n].seam == nil { rest[n].seam = try seam(rest[n - 1], rest[n]) }
+        return rest
     }
 
     // MARK: The saves menu
@@ -482,8 +561,9 @@ final class Finder {
     /// Two frames closer than this show the same picture, and the rest is compression noise. There's more noise where
     /// there's more movement, and in a slow scene a real step is tiny.
     private static func stillness(_ steps: [Double], _ i: Int, back: Int = 8, ahead: Int = 8) -> Double {
+        if ahead == 0 { return stillness(movement: movement(steps, i - 1, back - 1, 0)) }
         // Somebody who's barely moving may be about to run, so the calmer side counts.
-        stillness(movement: back == 0 ? movement(steps, i, 0, ahead) : min(movement(steps, i - 1, back - 1, 0), movement(steps, i + 1, 0, ahead - 1)))
+        return stillness(movement: back == 0 ? movement(steps, i, 0, ahead) : min(movement(steps, i - 1, back - 1, 0), movement(steps, i + 1, 0, ahead - 1)))
     }
 
     private static func stillness(movement: Double) -> Double {

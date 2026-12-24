@@ -81,6 +81,7 @@ final class Cutter {
             double start = finder.findStart(notes.moments, part(progress, Step.SEARCHING, 0, 1));
             pieces = Takes.cleanRun(notes.moments.stream().map(m -> m.moved(-start)).toList(), recording.end);
             keeps = finder.exact(pieces, part(progress, Step.MATCHING, 0, 0.7));
+            keeps = finder.withoutPauses(keeps, notes.moments.stream().map(m -> m.moved(-start)).toList());
             keeps = finder.withoutMenus(keeps, notes.menus.stream().map(m -> m.moved(-start)).toList(), part(progress, Step.MATCHING, 0.7, 0.3));
         }
 
@@ -103,13 +104,7 @@ final class Cutter {
             }
         }
 
-        double at = 0;
-        List<Cut> cuts = new ArrayList<>();
-        for (Keep keep : keeps) {
-            if (keep.seam != null) cuts.add(new Cut(at, keep.seam));
-            at += keep.to - keep.from;
-        }
-        return new Result(result, joiner.length(), recording.end - recording.start, cuts, pieces.getFirst().from() != null, keeps);
+        return new Result(result, joiner.length(), recording.end - recording.start, joiner.cuts(), pieces.getFirst().from() != null, keeps);
     }
 
     private static DoubleConsumer part(Progress progress, Step step, double from, double size) {

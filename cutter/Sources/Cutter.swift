@@ -36,7 +36,8 @@ struct Cutter {
         progress(.matching, 0)
         let pieces = Takes.cleanRun(moments.map { $0.moved(by: -start) }, length: recording.end)
         let run = try finder.exact(pieces) { progress(.matching, $0 * 0.7) }
-        let keeps = try finder.withoutMenus(run, notes.menus.map { $0.moved(by: -start) }) { progress(.matching, 0.7 + $0 * 0.3) }
+        let still = try finder.withoutPauses(run, moments.map { $0.moved(by: -start) })
+        let keeps = try finder.withoutMenus(still, notes.menus.map { $0.moved(by: -start) }) { progress(.matching, 0.7 + $0 * 0.3) }
 
         progress(.writing, 0)
         let joiner = Joiner(recording, keeps)
@@ -52,12 +53,7 @@ struct Cutter {
             try files.moveItem(at: draft, to: result)
         }
 
-        var at = 0.0
-        var cuts: [Cut] = []
-        for keep in keeps {
-            if let seam = keep.seam { cuts.append(Cut(time: at, clean: seam.looksClean, seam: seam)) }
-            at += (keep.to - keep.from)
-        }
+        let cuts = joiner.starts.compactMap { keep, time in keep.seam.map { Cut(time: time, clean: $0.looksClean, seam: $0) } }
         return Result(file: result, length: joiner.length, recorded: recording.end - recording.start, cuts: cuts,
                       startsLate: pieces.first?.from != nil, keeps: keeps)
     }

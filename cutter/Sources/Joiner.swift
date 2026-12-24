@@ -1,7 +1,8 @@
 import AVFoundation
 
 /// Writes the kept pieces as one video: every frame straight from the recording, on an even beat, with the sound of
-/// the same stretches underneath.
+/// the same stretches underneath. The frames are copied (see `Splicer`) if the recording allows it, and otherwise all
+/// of them are compressed anew.
 final class Joiner: @unchecked Sendable {
     private struct Part {
         let keep: Keep
@@ -27,12 +28,24 @@ final class Joiner: @unchecked Sendable {
     }
 
     var length: Double { Double(total) * recording.frameSeconds }
+    /// Where every piece starts in the new video, in seconds.
+    var starts: [(Keep, Double)] { parts.map { ($0.keep, Double($0.start) * recording.frameSeconds) } }
 
     func write(to url: URL, progress: @escaping (Double) -> Void) async throws {
         guard total > 0 else { throw CutterError.failed("There's nothing left to keep.") }
+        if let splicer = Splicer(recording, parts.map { ($0.keep, $0.start, $0.frames) }, total: total) {
+            do { return try await write(to: url, splicer, progress: progress) } catch {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        try await write(to: url, nil, progress: progress)
+    }
+
+    private func write(to url: URL, _ splicer: Splicer?, progress: @escaping (Double) -> Void) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: url.pathExtension.lowercased() == "mov" ? .mov : .mp4)
-        let video = makeVideoInput()
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: nil)
+        let video = splicer?.makeInput() ?? makeVideoInput()
+        let adaptor = splicer == nil ? AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: nil) : nil
+        guard writer.canAdd(video) else { throw CutterError.failed("This kind of video can't be written.") }
         writer.add(video)
         var sounds: [(AVAssetWriterInput, SoundStream)] = []
         for track in recording.audio {
@@ -53,9 +66,18 @@ final class Joiner: @unchecked Sendable {
                 let adaptor = Box(adaptor)
                 group.addTask {
                     var n = 0
+                    if let splicer {
+                        return try await Joiner.feed(video, "video") {
+                            guard let sample = try splicer.sample() else { return false }
+                            guard video.append(sample) else { throw CutterError.failed(writer.error?.localizedDescription ?? "") }
+                            n += 1
+                            if n % 30 == 0 { progress(splicer.progress) }
+                            return true
+                        }
+                    }
                     try await Joiner.feed(video, "video") {
                         guard let image = try picture.next() else { return false }
-                        guard adaptor.value.append(image, withPresentationTime: CMTime(value: frame.value * CMTimeValue(n), timescale: frame.timescale)) else {
+                        guard adaptor.value!.append(image, withPresentationTime: CMTime(value: frame.value * CMTimeValue(n), timescale: frame.timescale)) else {
                             throw CutterError.failed(writer.error?.localizedDescription ?? "")
                         }
                         n += 1
@@ -139,6 +161,9 @@ final class Box<T>: @unchecked Sendable {
 }
 
 extension Recording {
+    /// Whether frames are stored in another order than they're shown in.
+    var reorders: Bool { video.requiresFrameReordering }
+
     private func detail(_ key: CFString) -> Any? { CMFormatDescriptionGetExtension(format, extensionKey: key) }
 
     /// More than 8 bits per color.
