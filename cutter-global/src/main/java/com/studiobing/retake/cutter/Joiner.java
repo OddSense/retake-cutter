@@ -36,20 +36,45 @@ final class Joiner {
     record Part(Keep keep, int start, int frames) {
     }
 
+    /**
+     * A piece of sound: where it starts in the recording and in the new video, and how long it is there. In seconds.
+     *
+     * @param speed how fast the game was running for it, 1 being the usual
+     * @param cut   whether it comes after a cut. If not, only the speed changes, and the sound goes on where it was
+     */
+    record Sounding(double from, double length, double at, double speed, boolean cut) {
+    }
+
     private final Recording recording;
     private final List<Part> parts = new ArrayList<>();
     private final int total;
 
     Joiner(Recording recording, List<Keep> keeps) {
         this.recording = recording;
-        int at = 0;
-        for (Keep keep : keeps) {
-            int frames = (int) Math.round((keep.to - keep.from) / recording.frame);
-            if (frames <= 0) continue;
-            parts.add(new Part(keep, at, frames));
-            at += frames;
+        List<Keep> kept = keeps.stream().filter(keep -> keep.length() / recording.frame > 0.5).toList();
+        // Each piece starts where the game's clock says, to the nearest frame, and the one before it lasts until then.
+        // Rounding every place on its own keeps what's lost by it from adding up.
+        int[] starts = new int[kept.size() + 1];
+        for (int n = 0; n < kept.size(); n++) starts[n] = Math.max((int) Math.round(kept.get(n).place / recording.frame), n == 0 ? 0 : starts[n - 1] + 1);
+        if (!kept.isEmpty()) starts[kept.size()] = starts[kept.size() - 1] + Math.max(1, (int) Math.round(kept.getLast().length() / recording.frame));
+        for (int n = 0; n < kept.size(); n++) parts.add(new Part(kept.get(n), starts[n], starts[n + 1] - starts[n]));
+        total = starts[kept.size()];
+    }
+
+    /** The sound follows the same clock, but it isn't tied to whole frames. */
+    private List<Sounding> sounds() {
+        double[] at = new double[parts.size() + 1];
+        for (int n = 0; n < parts.size(); n++) {
+            Keep keep = parts.get(n).keep;
+            at[n] = Math.max(n == 0 ? 0 : at[n - 1], keep.place + (keep.soundFrom - keep.from) * keep.speed);
         }
-        total = at;
+        at[parts.size()] = Math.max(length(), at[Math.max(0, parts.size() - 1)]);
+        List<Sounding> sounds = new ArrayList<>();
+        for (int n = 0; n < parts.size(); n++) {
+            Keep keep = parts.get(n).keep;
+            sounds.add(new Sounding(keep.soundFrom, at[n + 1] - at[n], at[n], keep.speed, keep.seam != null));
+        }
+        return sounds;
     }
 
     double length() {
@@ -93,11 +118,11 @@ final class Joiner {
 
     private void compress(Path to, boolean mov, DoubleConsumer progress) throws CutterException {
         try (Output output = new Output(to, mov); PictureStream pictures = new PictureStream(recording)) {
-            pictures.start(parts.getFirst().keep);
+            pictures.start(parts.getFirst());
             output.begin(pictures.next());
             int n = 0;
             for (Part part : parts) {
-                pictures.start(part.keep);
+                pictures.start(part);
                 for (int i = 0; i < part.frames; i++) {
                     output.picture(pictures.next(), n++);
                     output.soundUntil(n * recording.frame);
@@ -140,7 +165,7 @@ final class Joiner {
                 track = avformat_new_stream(file, null);
                 track.time_base(encoder.time_base());
                 avcodec_parameters_from_context(track.codecpar(), encoder);
-                for (Part part : parts) stream.add(part.keep.from, part.frames * recording.frame, part.start * recording.frame);
+                sounds().forEach(stream::add);
             }
 
             void until(double time) throws CutterException {

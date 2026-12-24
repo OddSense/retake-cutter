@@ -12,18 +12,23 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.function.Predicate;
 
 /** Everything the mod noted while playing. */
 final class Takes {
     final List<Moment> moments = new ArrayList<>();
     final List<Menu> menus = new ArrayList<>();
+    final Pace pace = new Pace();
+    final List<Turn> turns = new ArrayList<>();
 
     /** One line of the mod's notes. What it doesn't have stays null. */
     private static final class Line {
         String what, save;
         Integer number;
-        Long wall, nanos, shown, pressed, resumed;
+        Long wall, nanos, shown, pressed, resumed, clock;
+        Double millis, rate;
+        double[] frames;
         Boolean open;
     }
 
@@ -39,13 +44,15 @@ final class Takes {
         }
         all.moments.sort(Comparator.comparingDouble(Moment::time));
         all.menus.sort(Comparator.comparingDouble(Menu::from));
+        all.pace.sort();
+        all.turns.sort(Comparator.comparingDouble(Turn::first));
         // The game was closed with the menu open. Whatever is noted next comes from another time playing.
         for (int n = 0; n < all.menus.size(); n++) {
             double from = all.menus.get(n).from(), to = all.menus.get(n).to();
             if (to != Double.POSITIVE_INFINITY) continue;
             for (Moment moment : all.moments) if (moment.time() > from) to = Math.min(to, moment.time());
             if (n + 1 < all.menus.size()) to = Math.min(to, all.menus.get(n + 1).from());
-            all.menus.set(n, new Menu(from, to));
+            all.menus.set(n, new Menu(from, to, Double.NaN));
         }
         return all;
     }
@@ -70,26 +77,54 @@ final class Takes {
         } catch (IOException e) {
             return;
         }
+        // A change of speed is noted a moment ahead, and one that comes up before it takes its place.
+        TreeMap<Long, Double> speeds = new TreeMap<>();
+        for (Line line : lines) {
+            if (!line.what.equals("speed")) continue;
+            speeds.tailMap(line.nanos, true).clear();
+            if (line.rate != null && line.rate > 0) speeds.put(line.nanos, line.rate / 20);
+        }
         lines.sort(Comparator.comparingLong(line -> line.nanos));
         double start = Double.NaN, opened = Double.NaN;
+        boolean closed = false;
         for (Line line : lines) {
             double steady = line.nanos / 1e9, here = line.wall / 1e6 - steady;
             if (Double.isNaN(start) || Math.abs(here - start) > 0.25) start = here;
             double time = steady + start;
+            // Slow motion ends with the game it was in.
+            if (line == lines.getFirst()) pace.changes.add(new Pace.Change(time, 1));
+            if (line.what.equals("speed") && speeds.containsKey(line.nanos)) pace.changes.add(new Pace.Change(time, speeds.get(line.nanos)));
+            if (line.what.equals("turns") && line.frames != null && line.frames.length >= 6) turns.add(turn(line.frames, time));
             if (line.what.equals("menu")) {
                 if (Boolean.TRUE.equals(line.open)) {
                     if (Double.isNaN(opened)) opened = time;
                 } else if (!Double.isNaN(opened)) {
-                    menus.add(new Menu(opened, time));
+                    menus.add(new Menu(opened, time, Double.NaN));
                     opened = Double.NaN;
+                    closed = true;
                 }
             }
+            // Only known a frame after the menu is gone.
+            if (line.what.equals("still") && closed && line.millis != null) menus.add(menus.removeLast().stillFor(line.millis / 1000));
             boolean rewind = line.what.equals("rewind");
             if (!rewind && !line.what.equals("save") || line.save == null || line.number == null) continue;
             moments.add(new Moment(rewind, line.save, line.number, time, (line.shown == null ? line.nanos : line.shown) / 1e9 + start,
-                    (line.pressed == null ? line.nanos : line.pressed) / 1e9 + start, line.resumed == null ? Double.POSITIVE_INFINITY : line.resumed / 1e9 + start));
+                    (line.pressed == null ? line.nanos : line.pressed) / 1e9 + start, line.resumed == null ? Double.POSITIVE_INFINITY : line.resumed / 1e9 + start,
+                    (line.clock == null ? line.nanos : line.clock) / 1e9 + start));
         }
-        if (!Double.isNaN(opened)) menus.add(new Menu(opened, Double.POSITIVE_INFINITY));
+        if (!Double.isNaN(opened)) menus.add(new Menu(opened, Double.POSITIVE_INFINITY, Double.NaN));
+    }
+
+    /** Three numbers a frame: how long after the first, in millionths of a second, and both angles in thousandths of a degree. */
+    private static Turn turn(double[] frames, double start) {
+        int count = frames.length / 3;
+        double[] times = new double[count], yaws = new double[count], pitches = new double[count];
+        for (int n = 0; n < count; n++) {
+            times[n] = start + frames[n * 3] / 1e6;
+            yaws[n] = frames[n * 3 + 1] / 1000;
+            pitches[n] = frames[n * 3 + 2] / 1000;
+        }
+        return new Turn(times, yaws, pitches);
     }
 
     /**

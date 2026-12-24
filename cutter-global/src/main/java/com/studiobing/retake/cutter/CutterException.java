@@ -20,7 +20,7 @@ final class CutterException extends Exception {
     }
 
     static CutterException noRewinds() {
-        return new CutterException(Kind.NO_REWINDS, "No rewinds found in this recording");
+        return new CutterException(Kind.NO_REWINDS, "No rewinds or slow motion found in this recording");
     }
 
     static CutterException failed(String why) {

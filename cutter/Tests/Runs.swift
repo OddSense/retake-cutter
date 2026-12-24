@@ -14,13 +14,13 @@ import Foundation
                 case 2:
                     let name = "s\(saves.count)"
                     // Between two numbers, right after the last one.
-                    moments.append(Moment(kind: .save, save: name, number: 0, time: Double(clock) - 0.4, shown: 0, pressed: 0))
+                    moments.append(Moment(kind: .save, save: name, number: 0, time: Double(clock) - 0.4, shown: 0, pressed: 0, clock: 0))
                     saves.append((name, list))
                     list.append(clock); clock += 1
                 default:
                     guard let save = Bool.random() ? saves.last : saves.randomElement() else { continue }
                     clock += Int.random(in: 1...3)
-                    moments.append(Moment(kind: .rewind, save: save.0, number: 0, time: Double(clock) - 0.6, shown: 0, pressed: 0))
+                    moments.append(Moment(kind: .rewind, save: save.0, number: 0, time: Double(clock) - 0.6, shown: 0, pressed: 0, clock: 0))
                     list = save.1
                     list.append(clock); clock += 1
                 }

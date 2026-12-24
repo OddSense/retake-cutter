@@ -24,8 +24,9 @@ final class Cutter {
 
     /**
      * @param startsLate the run goes back to a save from before the recording, so it starts partway in
+     * @param start      the shared clock's time at the recording's zero
      */
-    record Result(Path file, double length, double recorded, List<Cut> cuts, boolean startsLate, List<Keep> keeps) {
+    record Result(Path file, double length, double recorded, List<Cut> cuts, boolean startsLate, List<Keep> keeps, double start) {
     }
 
     /** Thrown out of the middle of the work when the window gets closed. */
@@ -73,16 +74,21 @@ final class Cutter {
         Takes notes = Takes.load(folders);
         // The video comes first: telling somebody about missing notes is no help if they picked the wrong file.
         Recording recording = new Recording(file);
-        if (notes.moments.stream().noneMatch(Moment::isRewind)) throw CutterException.noNotes();
+        if (notes.moments.stream().noneMatch(Moment::isRewind) && notes.turns.isEmpty()) throw CutterException.noNotes();
         List<Piece> pieces;
         List<Keep> keeps;
+        double start;
         try (Looker looker = new Looker(recording)) {
             Finder finder = new Finder(recording, looker);
-            double start = finder.findStart(notes.moments, part(progress, Step.SEARCHING, 0, 1));
-            pieces = Takes.cleanRun(notes.moments.stream().map(m -> m.moved(-start)).toList(), recording.end);
+            start = finder.findStart(notes.moments, notes.turns, part(progress, Step.SEARCHING, 0, 1));
+            double back = -start;
+            finder.pace = notes.pace.moved(back);
+            pieces = Takes.cleanRun(notes.moments.stream().map(m -> m.moved(back)).toList(), recording.end);
             keeps = finder.exact(pieces, part(progress, Step.MATCHING, 0, 0.7));
-            keeps = finder.withoutPauses(keeps, notes.moments.stream().map(m -> m.moved(-start)).toList());
-            keeps = finder.withoutMenus(keeps, notes.menus.stream().map(m -> m.moved(-start)).toList(), part(progress, Step.MATCHING, 0.7, 0.3));
+            List<Moment> moments = notes.moments.stream().map(m -> m.moved(back)).toList();
+            List<Menu> menus = notes.menus.stream().map(m -> m.moved(back)).toList();
+            keeps = finder.withoutMenus(finder.withoutPauses(keeps, moments), menus, part(progress, Step.MATCHING, 0.7, 0.3));
+            keeps = finder.placed(keeps, pieces, moments, menus);
         }
 
         progress.show(Step.WRITING, 0);
@@ -104,7 +110,7 @@ final class Cutter {
             }
         }
 
-        return new Result(result, joiner.length(), recording.end - recording.start, joiner.cuts(), pieces.getFirst().from() != null, keeps);
+        return new Result(result, joiner.length(), recording.end - recording.start, joiner.cuts(), pieces.getFirst().from() != null, keeps, start);
     }
 
     private static DoubleConsumer part(Progress progress, Step step, double from, double size) {

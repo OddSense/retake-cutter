@@ -7,7 +7,7 @@ enum CutterError: LocalizedError {
         switch self {
         case .unreadable: "Not a video this app can read"
         case .noTakes: "No saves or rewinds found. Retake 0.34.0 or newer has to be running while recording."
-        case .noRewinds: "No rewinds found in this recording"
+        case .noRewinds: "No rewinds or slow motion found in this recording"
         case .failed(let why): "Couldn't make the video. \(why)"
         }
     }
@@ -33,6 +33,33 @@ struct Look {
             }
         }
         return Double(sum) / Double(max(1, cells.count)) / Double(Look.scale)
+    }
+
+    /// How many cells the picture moved to the right and down until `next`.
+    func shift(to next: Look) -> (Double, Double) {
+        let (w, h) = Looker.fine
+        guard cells.count == w * h, next.cells.count == w * h else { return (0, 0) }
+        /// The average of every column and of every row, without the hand and the hotbar at the bottom.
+        func sums(_ cells: [UInt16]) -> ([Double], [Double]) {
+            var across = [Double](repeating: 0, count: w), down = [Double](repeating: 0, count: h * 7 / 10)
+            for y in down.indices { for x in 0..<w { let c = Double(cells[y * w + x]); across[x] += c; down[y] += c } }
+            return (across.map { $0 / Double(down.count * Look.scale) }, down.map { $0 / Double(w * Look.scale) })
+        }
+        func moved(_ one: [Double], _ two: [Double], _ reach: Int) -> Double {
+            func off(_ by: Int) -> Double {
+                let from = max(0, -by), to = min(one.count, one.count - by)
+                var sum = 0.0
+                for i in from..<to { sum += (one[i] - two[i + by]) * (one[i] - two[i + by]) }
+                return sum / Double(to - from)
+            }
+            let all = (-reach...reach).map(off), best = all.indices.min { all[$0] < all[$1] }!
+            guard best > 0, best < all.count - 1 else { return Double(best - reach) }
+            // Between two cells, where a curve through the best one and its neighbors is lowest.
+            let bend = all[best - 1] - 2 * all[best] + all[best + 1]
+            return Double(best - reach) + (bend > 0 ? (all[best - 1] - all[best + 1]) / (2 * bend) : 0)
+        }
+        let (one, two) = (sums(cells), sums(next.cells))
+        return (moved(one.0, two.0, 20), moved(one.1, two.1, 14))
     }
 
     static let scale = 128
@@ -66,6 +93,11 @@ struct Recording {
                                   frame: CMTime(value: 1, timescale: 60))
         recording = recording.with(frame: try recording.measureFrame())
         return recording
+    }
+
+    /// When the frame came up that's on screen at a moment. That can be long before it, if nothing has moved since.
+    func onScreen(_ time: Double) -> Double {
+        video.makeSampleCursor(presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 90000))?.presentationTimeStamp.seconds ?? time
     }
 
     private func with(frame: CMTime) -> Recording {

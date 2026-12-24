@@ -15,10 +15,10 @@ enum CommandLineMode {
             do {
                 let began = Date()
                 let result = try await cutter.run(file) { _, _ in }
-                let keeps = result.keeps.map { ["from": $0.from, "to": $0.to] }
+                let keeps = result.keeps.map { ["from": $0.from, "to": $0.to, "speed": $0.speed, "place": $0.place] }
                 let cuts: [[String: Any]] = result.cuts.map { ["time": $0.time, "clean": $0.clean, "jump": $0.seam.jump, "movement": $0.seam.movement] }
                 let summary: [String: Any] = ["file": result.file.path, "length": result.length, "recorded": result.recorded, "keeps": keeps,
-                                              "cuts": cuts, "startsLate": result.startsLate, "took": Date().timeIntervalSince(began)]
+                                              "cuts": cuts, "startsLate": result.startsLate, "start": result.start, "took": Date().timeIntervalSince(began)]
                 print(String(decoding: try JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]), as: UTF8.self))
                 exit(0)
             } catch {

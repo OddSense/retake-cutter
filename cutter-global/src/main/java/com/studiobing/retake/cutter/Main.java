@@ -36,12 +36,13 @@ public final class Main {
             for (Cutter.Cut cut : result.cuts()) {
                 cuts.add(Map.of("time", cut.time(), "clean", cut.seam().looksClean(), "jump", cut.seam().jump(), "movement", cut.seam().movement()));
             }
-            for (Keep keep : result.keeps()) keeps.add(Map.of("from", keep.from, "to", keep.to));
+            for (Keep keep : result.keeps()) keeps.add(Map.of("from", keep.from, "to", keep.to, "speed", keep.speed, "place", keep.place));
             summary.put("cuts", cuts);
             summary.put("file", result.file().toString());
             summary.put("keeps", keeps);
             summary.put("length", result.length());
             summary.put("recorded", result.recorded());
+            summary.put("start", result.start());
             summary.put("startsLate", result.startsLate());
             summary.put("took", (System.nanoTime() - began) / 1e9);
             out.println(new GsonBuilder().disableHtmlEscaping().create().toJson(summary));

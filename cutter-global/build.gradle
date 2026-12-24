@@ -47,6 +47,8 @@ jar {
 tasks.register('gather') {
     dependsOn jar
     doLast {
+        // Or an older version would still be in there, and start instead of this one.
+        project.delete layout.buildDirectory.dir('gathered')
         project.copy { from jar, configurations.runtimeClasspath; into layout.buildDirectory.dir('gathered/app') }
         targets.each { t -> project.copy { from configurations["native-$t"]; into layout.buildDirectory.dir("gathered/$t") } }
     }

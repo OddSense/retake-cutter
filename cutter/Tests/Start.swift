@@ -7,9 +7,9 @@ import AVFoundation
     static func main() async throws {
         let folder = URL(fileURLWithPath: CommandLine.arguments[1]), other = URL(fileURLWithPath: CommandLine.arguments[2])
         let recording = try await Recording.open(folder.appendingPathComponent("recording.mov")), finder = Finder(recording)
-        func notes(_ f: URL) -> [Moment] { Takes.load([f.appendingPathComponent("notes")]) }
+        func notes(_ f: URL) -> [Moment] { Takes.load([f.appendingPathComponent("notes")]).moments }
         let looks = try Looker(recording: recording).looks(from: 0, to: recording.end, grid: Looker.coarse)
-        let known = try? await finder.findStart(notes(folder)) { _ in }
+        let known = try? await finder.findStart(notes(folder), []) { _ in }
         let everybody = try FileManager.default.contentsOfDirectory(at: other, includingPropertiesForKeys: nil).filter { $0.lastPathComponent != folder.lastPathComponent }
         let others = everybody.flatMap(notes).sorted { $0.time < $1.time }
         let blind = Finder.searchEverything((others + notes(folder)).sorted { $0.time < $1.time }, looks, frame: recording.frameSeconds, length: recording.end)

@@ -16,15 +16,25 @@ final class Joiner: @unchecked Sendable {
 
     init(_ recording: Recording, _ keeps: [Keep]) {
         self.recording = recording
-        var parts: [Part] = [], at = 0
-        for keep in keeps {
-            let frames = Int(((keep.to - keep.from) / recording.frameSeconds).rounded())
-            guard frames > 0 else { continue }
-            parts.append(Part(keep: keep, start: at, frames: frames))
-            at += frames
+        let frame = recording.frameSeconds
+        let keeps = keeps.filter { $0.length / frame > 0.5 }
+        // Each piece starts where the game's clock says, to the nearest frame, and the one before it lasts until then.
+        // Rounding every place on its own keeps what's lost by it from adding up.
+        var starts: [Int] = []
+        for keep in keeps { starts.append(max(Int((keep.place / frame).rounded()), starts.last.map { $0 + 1 } ?? 0)) }
+        if let last = keeps.last { starts.append(starts.last! + max(1, Int((last.length / frame).rounded()))) }
+        parts = keeps.indices.map { Part(keep: keeps[$0], start: starts[$0], frames: starts[$0 + 1] - starts[$0]) }
+        total = starts.last ?? 0
+    }
+
+    /// The sound follows the same clock, but it isn't tied to whole frames.
+    private var sounds: [SoundStream.Stretch] {
+        var at = parts.map { max(0, $0.keep.place + ($0.keep.soundFrom - $0.keep.from) * $0.keep.speed) }
+        at.append(length)
+        for n in at.indices.dropFirst() { at[n] = max(at[n], at[n - 1]) }
+        return parts.indices.map {
+            SoundStream.Stretch(from: parts[$0].keep.soundFrom, length: at[$0 + 1] - at[$0], at: at[$0], speed: parts[$0].keep.speed, cut: parts[$0].keep.seam != nil)
         }
-        self.parts = parts
-        total = at
     }
 
     var length: Double { Double(total) * recording.frameSeconds }
@@ -61,7 +71,7 @@ final class Joiner: @unchecked Sendable {
 
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
-                let picture = PictureStream(recording, parts.map { ($0.keep, $0.frames) })
+                let picture = PictureStream(recording, parts.map { ($0.keep, $0.start, $0.frames) })
                 let frame = recording.frame, total = total
                 let adaptor = Box(adaptor)
                 group.addTask {
@@ -86,7 +96,7 @@ final class Joiner: @unchecked Sendable {
                     }
                 }
                 for (input, stream) in sounds {
-                    stream.plan(parts.map { ($0.keep.from, Double($0.frames) * frame.seconds, Double($0.start) * frame.seconds) })
+                    stream.plan(self.sounds)
                     group.addTask {
                         try await Joiner.feed(input, "sound") {
                             guard let sample = try stream.next() else { return false }
@@ -186,16 +196,16 @@ extension Recording {
 /// Hands out the frames of the new video one by one.
 private final class PictureStream: @unchecked Sendable {
     private let recording: Recording
-    private let parts: [(keep: Keep, frames: Int)]
+    private let parts: [(keep: Keep, start: Int, frames: Int)]
     private var part = -1, n = 0
     private var reader: AVAssetReader?
     private var output: AVAssetReaderTrackOutput?
     private var current: CVPixelBuffer?
     private var upcoming: (time: Double, image: CVPixelBuffer)?
 
-    init(_ recording: Recording, _ parts: [(Keep, Int)]) {
+    init(_ recording: Recording, _ parts: [(Keep, Int, Int)]) {
         self.recording = recording
-        self.parts = parts.map { (keep: $0.0, frames: $0.1) }
+        self.parts = parts.map { (keep: $0.0, start: $0.1, frames: $0.2) }
     }
 
     func next() throws -> CVPixelBuffer? {
@@ -208,8 +218,11 @@ private final class PictureStream: @unchecked Sendable {
             }
             try open(parts[part].keep)
         }
-        // Half a frame of room, so a recorder that's a little early or late never makes one repeat or go missing.
-        let time = parts[part].keep.from + (Double(n) + 0.5) * recording.frameSeconds
+        // Half a frame of room, so a recorder that's a little early or late never makes one repeat or go missing. The last
+        // one may have to stay up for longer, but what comes after it in the recording never shows.
+        let keep = parts[part].keep, frame = recording.frameSeconds
+        let moment = keep.speed == 1 ? keep.from + Double(n) * frame : keep.moment(Double(parts[part].start + n) * frame)
+        let time = min(moment + frame / 2, keep.to - frame * 0.48)
         while let next = upcoming, next.time <= time || current == nil {
             current = next.image
             upcoming = try read()

@@ -14,6 +14,7 @@ public final class Check {
         runs();
         speeds();
         names();
+        slowMotion();
         System.out.println(wrong == 0 ? "All right" : wrong + " WRONG");
         System.exit(wrong == 0 ? 0 : 1);
     }
@@ -45,13 +46,13 @@ public final class Check {
                 } else if (what == 2) {
                     String name = "s" + saves.size();
                     // Between two numbers, right after the last one.
-                    moments.add(new Moment(false, name, 0, clock - 0.4, 0, 0, 0));
+                    moments.add(new Moment(false, name, 0, clock - 0.4, 0, 0, 0, 0));
                     saves.add(new Saved(name, new ArrayList<>(list)));
                     list.add(clock++);
                 } else if (!saves.isEmpty()) {
                     Saved save = dice.nextBoolean() ? saves.getLast() : saves.get(dice.nextInt(saves.size()));
                     clock += 1 + dice.nextInt(3);
-                    moments.add(new Moment(true, save.name, 0, clock - 0.6, 0, 0, 0));
+                    moments.add(new Moment(true, save.name, 0, clock - 0.6, 0, 0, 0, 0));
                     list = new ArrayList<>(save.list);
                     list.add(clock++);
                 }
@@ -115,5 +116,49 @@ public final class Check {
     }
 
     private Check() {
+    }
+
+    /** Counts the game's clock in tiny steps, and {@link Pace} has to come to the same, in both directions. */
+    private static void slowMotion() {
+        Random dice = new Random(4);
+        int checked = 0;
+        for (int n = 0; n < 2000; n++) {
+            Pace pace = new Pace();
+            for (int i = dice.nextInt(8); i > 0; i--) pace.changes.add(new Pace.Change(dice.nextInt(1000) / 100.0, (1 + dice.nextInt(20)) / 20.0));
+            pace.sort();
+            double from = dice.nextInt(1000) / 100.0, to = from + dice.nextInt(800) / 100.0, sum = 0;
+            for (int i = (int) Math.round(from * 100); i < Math.round(to * 100); i++) sum += 0.01 * pace.speed(i / 100.0 + 0.005);
+            expect(Math.abs(pace.game(from, to) - sum) < 1e-6, "game time " + pace.changes + " " + from + " " + to);
+            expect(Math.abs(pace.time(pace.game(from, to), from) - to) < 1e-6, "and back " + pace.changes + " " + from + " " + to);
+            expect(Math.abs(pace.game(to, from) + sum) < 1e-6, "backward");
+            checked++;
+        }
+        // Sound that was played slower has to come out as it was: a tone of 440 Hz, at every speed there is.
+        for (int rate = 1; rate <= 10; rate++) {
+            double speed = rate / 20.0;
+            int[] next = {0};
+            Faster faster = new Faster(count -> {
+                float[][] samples = new float[2][count];
+                for (int i = 0; i < count; i++) samples[0][i] = samples[1][i] = (float) Math.sin((next[0] + i) * speed * 440 * 2 * Math.PI / 48000);
+                next[0] += count;
+                return samples;
+            }, speed, Faster.reach(speed) + 0.3, 2);
+            double worst = 0;
+            int done = 0;
+            for (int part = 0; part < 6; part++) {
+                float[][] got;
+                try {
+                    got = faster.read(700 + part * 111);
+                } catch (CutterException e) {
+                    throw new AssertionError(e);
+                }
+                for (int i = 0; i < got[0].length; i++, done++) {
+                    double right = Math.sin(((Faster.reach(speed) + 0.3) * speed + done) * 440 * 2 * Math.PI / 48000);
+                    worst = Math.max(worst, Math.max(Math.abs(got[0][i] - right), Math.abs(got[1][i] - right)));
+                }
+            }
+            expect(worst < 0.002, "sound at " + rate + " ticks a second, off by " + worst);
+        }
+        System.out.println(checked + " kinds of slow motion");
     }
 }

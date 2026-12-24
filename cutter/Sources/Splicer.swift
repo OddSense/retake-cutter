@@ -67,7 +67,11 @@ final class Splicer: @unchecked Sendable {
             let first = order.partitioningIndex { stored[$0].time.seconds > piece.keep.firstFrame - recording.frameSeconds / 8 }
             let shown = frames(piece.keep, start: piece.start, frames: piece.frames, order[first...])
             guard !shown.isEmpty else { continue }
-            if let last = runs.last, last.next == first {
+            if piece.keep.speed != 1 {
+                // Hardly anything can be copied out of slow motion, as most of its frames go. A little at a time, or all of
+                // it would have to fit into memory.
+                for from in stride(from: 0, to: shown.count, by: 240) { runs.append((Array(shown[from..<min(from + 240, shown.count)]), -1)) }
+            } else if let last = runs.last, last.next == first {
                 runs[runs.count - 1] = (last.shown + shown, first + shown.count)
             } else {
                 runs.append((shown, first + shown.count))
@@ -96,10 +100,20 @@ final class Splicer: @unchecked Sendable {
     private func frames(_ keep: Keep, start: Int, frames: Int, _ order: ArraySlice<Int>) -> [Shown] {
         let frame = recording.frameSeconds
         var shown: [Shown] = [], last = -1
+        if keep.speed != 1 {
+            // Whichever picture is nearest to the moment that each frame of the new video stands for.
+            var at = order.startIndex
+            for slot in start..<start + frames where at < order.endIndex {
+                let moment = keep.moment(Double(slot) * frame)
+                while at + 1 < order.endIndex, case let next = stored[order[at + 1]].time.seconds, next <= moment + frame / 2, next < keep.to - frame * 0.48 { at += 1 }
+                if shown.last?.stored != order[at] { shown.append(Shown(stored: order[at], slot: slot)) }
+            }
+            return shown
+        }
         for i in order {
             // The recorder's times wobble by a few milliseconds. On an even beat, every frame gets its own turn.
             let slot = max(last + 1, Int(((stored[i].time.seconds - keep.from) / frame - 0.02).rounded()))
-            guard slot < frames else { break }
+            guard slot < frames, stored[i].time.seconds < keep.to - frame * 0.48 else { break }
             shown.append(Shown(stored: i, slot: start + slot))
             last = slot
         }

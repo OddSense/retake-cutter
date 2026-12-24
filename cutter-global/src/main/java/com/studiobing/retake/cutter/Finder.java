@@ -16,6 +16,8 @@ final class Finder {
     private final Recording recording;
     private final Looker looker;
     private final double frame;
+    /** How fast the game was running, in the recording's own time. */
+    Pace pace = new Pace();
 
     Finder(Recording recording, Looker looker) {
         this.recording = recording;
@@ -44,7 +46,7 @@ final class Finder {
      * picture jumps at each one, and what comes up is a picture from earlier in the video, exactly as long before as the
      * notes say. Returns the shared clock's time at the video's zero.
      */
-    double findStart(List<Moment> moments, DoubleConsumer progress) throws CutterException {
+    double findStart(List<Moment> moments, List<Turn> turns, DoubleConsumer progress) throws CutterException {
         double length = recording.end;
         // The date is mostly right to within a second, so a short look around each rewind is enough. That only counts if
         // nearly all of them fit without a doubt. If not, it takes a longer look.
@@ -73,11 +75,103 @@ final class Finder {
                 if (!Double.isNaN(offset)) return guess - offset;
             }
         }
+        // No rewinds, only slow motion.
+        for (double guess : Dates.guesses(recording)) {
+            double offset = offset(turns.stream().map(turn -> turn.moved(-guess)).toList());
+            if (!Double.isNaN(offset)) return guess - offset;
+        }
         // The file's dates are no help, for example after sending it to another computer. Look through all of it.
+        if (moments.stream().noneMatch(Moment::isRewind)) throw CutterException.noRewinds();
         List<Look> looks = looker.looks(recording.start, recording.end, Looker.COARSE, part -> progress.accept(0.5 + 0.5 * part));
         double start = searchEverything(moments, looks, frame, length);
         if (Double.isNaN(start)) throw CutterException.noRewinds();
         return start;
+    }
+
+    /** How far the picture moved from one frame to the next, in cells. */
+    private record Move(double from, double to, double x, double y) {
+    }
+
+    /**
+     * Finds the camera's noted turns in the picture, which moves the other way whenever the camera does. Returns how much
+     * later everything is in the recording than {@code all} say, or NaN if nothing fits.
+     */
+    private double offset(List<Turn> all) throws CutterException {
+        double reach = 4;
+        // Only where the camera moved, and no more than it takes.
+        List<Turn> turns = spread(all.stream().filter(turn -> turn.first() > -reach && turn.last() < recording.end + reach && turn.moved() > 2).toList(), 16);
+        if (turns.isEmpty()) return Double.NaN;
+        List<Stretch> windows = new ArrayList<>();
+        for (Turn turn : turns) windows.add(new Stretch(turn.first() - reach, turn.last() + reach));
+        windows = merge(windows);
+        looker.prepare(windows);
+        List<Move> moves = new ArrayList<>();
+        for (Stretch window : windows) {
+            List<Look> looks = looker.looks(window.from(), window.to());
+            for (int i = 1; i < looks.size(); i++) {
+                Look one = looks.get(i - 1), two = looks.get(i);
+                if (two.time - one.time >= frame * 1.5) continue;
+                double[] shift = one.shift(two);
+                moves.add(new Move(one.time, two.time, shift[0], shift[1]));
+            }
+        }
+        double step = frame / 4;
+        int most = (int) (reach / step), best = 0;
+        double[] fits = IntStream.rangeClosed(0, most * 2).parallel().mapToDouble(n -> fit((n - most) * step, turns, moves)).toArray();
+        for (int n = 0; n < fits.length; n++) if (fits[n] > fits[best]) best = n;
+        if (fits[best] <= 0.5) return Double.NaN;
+        double other = 0, least = fits[best];
+        for (int n = 0; n < fits.length; n++) {
+            if (Math.abs(n - best) * step > 0.4) other = Math.max(other, fits[n]);
+            if (Math.abs(n - best) < 8) least = Math.min(least, fits[n]);
+        }
+        if (other >= fits[best] * 0.85) return Double.NaN;
+        // Anywhere within one of the game's frames fits just as well. What's noted is when it was made, and that's at the
+        // end of it.
+        least = fits[best] - (fits[best] - least) * 0.02;
+        int from = best, to = best;
+        for (int n = Math.max(0, best - 7); n <= Math.min(fits.length - 1, best + 7); n++) {
+            if (fits[n] < least) continue;
+            from = Math.min(from, n);
+            to = Math.max(to, n);
+        }
+        double[] gaps = turns.stream().flatMapToDouble(turn -> IntStream.range(1, turn.times().length).mapToDouble(n -> turn.times()[n] - turn.times()[n - 1])).sorted().toArray();
+        return ((from + to) / 2.0 - most) * step + Math.min(frame, gaps[gaps.length / 2]) / 2;
+    }
+
+    /**
+     * How well what's seen fits what's noted. Every move counts at most as much as it was noted, so a flash or a sudden
+     * jump can't drown out the rest.
+     */
+    private static double fit(double offset, List<Turn> turns, List<Move> moves) {
+        List<double[]> pairs = new ArrayList<>();
+        for (Turn turn : turns) {
+            // The first one that's noted.
+            int from = 0, past = moves.size();
+            while (from < past) {
+                int middle = (from + past) >>> 1;
+                if (moves.get(middle).from - offset >= turn.first()) past = middle; else from = middle + 1;
+            }
+            for (Move move : moves.subList(from, moves.size())) {
+                if (move.to - offset > turn.last()) break;
+                int one = turn.at(move.from - offset), two = turn.at(move.to - offset);
+                if (one < 0 || two < 0) continue;
+                double x = turn.yaws()[one] - turn.yaws()[two], y = turn.pitches()[one] - turn.pitches()[two];
+                // Too far to be found again in the next picture.
+                if (Math.abs(x) > 8 || Math.abs(y) > 6) continue;
+                pairs.add(new double[]{move.x, move.y, x, y});
+            }
+        }
+        // How far the picture moves for one degree depends on the field of view.
+        double[] scales = pairs.stream().filter(p -> Math.hypot(p[2], p[3]) > 0.2).mapToDouble(p -> (p[0] * p[2] + p[1] * p[3]) / (p[2] * p[2] + p[3] * p[3])).sorted().toArray();
+        if (scales.length < 12 || scales[scales.length / 2] <= 0.2) return 0;
+        double scale = scales[scales.length / 2], sum = 0, most = 0;
+        for (double[] p : pairs) {
+            double x = p[2] * scale, y = p[3] * scale, weight = Math.min(4, Math.hypot(x, y));
+            sum += weight * 2 * (p[0] * x + p[1] * y) / (p[0] * p[0] + p[1] * p[1] + x * x + y * y + 0.02);
+            most += weight;
+        }
+        return sum / most;
     }
 
     private static <T> List<T> spread(List<T> all, int count) {
@@ -360,7 +454,7 @@ final class Finder {
                 first++;
             }
         }
-        Keep keep;
+        final Keep keep;
         if (first < count && after.get(first).time <= rewind.time() + frame * 4) {
             keep = new Keep(after.get(first).time, recording.end, after.get(first).time);
         } else {
@@ -379,7 +473,29 @@ final class Finder {
         double movement = match.last > 0 ? before.get(match.last).difference(before.get(match.last - 1)) : 0;
         for (int i = next; i < Math.min(next + 3, count - 1); i++) movement = Math.max(movement, after.get(i + 1).difference(after.get(i)));
         for (int i = Math.max(1, match.last - 2); i < Math.max(1, match.last); i++) movement = Math.max(movement, before.get(i).difference(before.get(i - 1)));
-        keep.seam = new Keep.Seam(before.get(match.last).difference(after.get(next)), movement);
+        double jump = before.get(match.last).difference(after.get(next));
+        // The recorder couldn't keep up and missed the first pictures of the new take. The game went on all the same, so
+        // something has to fill that time. Both takes start out from the same moment, so mostly the thrown away one gets
+        // closer to what comes next than a picture that just stays up.
+        double since = held ? rewind.clock() - frame * 0.4 : rewind.shown() + frame * 0.25;
+        int newest = up;
+        double[] earlier = IntStream.range(0, count).filter(i -> after.get(i).time > since + (i < newest ? frame * 1.25 : 0) && after.get(i).time < keep.from - frame / 2)
+                .mapToDouble(i -> after.get(i).time).toArray();
+        double late = (earlier.length > 0 ? earlier[0] : keep.from) - rewind.time();
+        if (late > frame * 3) {
+            keep.soundFrom = rewind.time() + frame * 2.5;
+            // Its own pause comes out later, like any other.
+            double on = save.goesOn();
+            double until = pace.time(pace.game(rewind.time(), rewind.time() + late), on);
+            Look last = null;
+            for (Look look : looker.looks(on, until)) if (look.time < until - frame * 0.5) last = look;
+            if (last != null && last.time > before.get(match.last).time + frame / 2 && last.difference(after.get(next)) < jump) {
+                keeps.getLast().to = until;
+                jump = last.difference(after.get(next));
+            }
+        }
+        keep.earlier = earlier;
+        keep.seam = new Keep.Seam(jump, movement);
         keeps.add(keep);
     }
 
@@ -429,6 +545,10 @@ final class Finder {
                 alreadyPast = true;
             }
         }
+        if (before.get(last).time > save.resumed() - frame / 2) {
+            // The game was already going on again there, so that's a picture of the old take.
+            last = runStart(before, steps, Math.max(0, Look.after(before, save.resumed() - frame / 2) - 1), save, still, held);
+        }
         boolean sharp = last > 0 && moving(steps, last, 8, 8);
         double time = before.get(last).time;
         // One frame of the pause is enough, as the rest would look like a stutter.
@@ -465,6 +585,7 @@ final class Finder {
             Keep now = keep;
             for (Moment save : pauses) {
                 if (!pausesIn(now, save)) continue;
+                double gone = save.resumed() - save.time();
                 List<Look> looks = looker.looks(pausing(save).from(), pausing(save).to());
                 double[] steps = jumps(looks);
                 int[] fresh = IntStream.range(1, Math.max(1, steps.length)).filter(i -> steps[i] > stillness(steps, i)).toArray();
@@ -478,11 +599,19 @@ final class Finder {
                     last = one;
                     next = two;
                 }
-                if (most <= 0 || next - last <= frame * 1.5 || next - last >= save.resumed() - save.time() + frame * 4 || last <= now.from || next >= now.to) continue;
                 Keep part = now.copy();
-                part.to = last + frame;
                 rest.add(part);
-                now = new Keep(next, now.to, next);
+                if (most > 0 && next - last > frame * 1.5 && next - last < gone + frame * 4 && last > now.from && next < now.to) {
+                    part.to = last + frame;
+                    now = new Keep(next, now.to, next);
+                } else {
+                    // Nothing moves, so any of the frames will do.
+                    int shown = Look.before(looks, save.resumed() - frame / 2);
+                    double from = shown < looks.size() ? looks.get(shown).time : save.resumed();
+                    part.to = from - (gone > frame * 1.5 ? gone : 0);
+                    int up = Look.after(looks, from) - 1;
+                    now = new Keep(from, now.to, up < 0 ? from : looks.get(up).time);
+                }
             }
             rest.add(now);
         }
@@ -498,6 +627,106 @@ final class Finder {
         return new Stretch(save.time() - frame * 10, save.resumed() + frame * 10);
     }
 
+    // ================================================================ the game's clock
+
+    /** Something that took time in the recording, but none in the game. */
+    private record Lost(double at, double time) {
+    }
+
+    /**
+     * Gives every piece its place in the new video, going by the game's clock instead of by counting frames. The two
+     * differ by a few milliseconds at every cut, and by more where the recorder missed something. That would add up, and
+     * the shaking hunger bar shows how long the game has really been running for.
+     */
+    List<Keep> placed(List<Keep> keeps, List<Piece> pieces, List<Moment> moments, List<Menu> menus) throws CutterException {
+        if (keeps.isEmpty()) return keeps;
+        List<Lost> lost = new ArrayList<>();
+        for (int n = 0; n < pieces.size(); n++) {
+            Moment rewind = pieces.get(n).from(), end = pieces.get(n).to(), save = n > 0 ? pieces.get(n - 1).to() : null;
+            if (rewind != null && save != null) {
+                // Two steps, because what fills in for missing pictures comes from after the save.
+                double on = save.goesOn();
+                lost.add(new Lost(on, pace.game(save.time(), on)));
+                lost.add(new Lost(rewind.time(), pace.game(on, rewind.clock())));
+            }
+            double from = rewind == null ? Double.NEGATIVE_INFINITY : rewind.time(), to = end == null ? Double.POSITIVE_INFINITY : end.time();
+            for (Moment moment : moments) {
+                if (moment.isSave() && moment.time() > from && moment.time() < to) lost.add(new Lost(moment.goesOn(), pace.game(moment.time(), moment.goesOn())));
+            }
+            for (Menu menu : menus) {
+                if (menu.from() < from || menu.to() > to) continue;
+                double still = menu.still();
+                if (Double.isNaN(still)) {
+                    // Older notes don't say how long it was, and then the pictures are the better clue.
+                    still = menu.to() - menu.from();
+                    for (int k = 1; k < keeps.size(); k++) {
+                        if (keeps.get(k).from <= menu.to() - frame * 4 || keeps.get(k - 1).to >= menu.to() + frame * 4) continue;
+                        double seen = keeps.get(k).from - keeps.get(k - 1).to;
+                        if (seen > 0 && Math.abs(seen - still) < 1) still = seen;
+                        break;
+                    }
+                }
+                lost.add(new Lost(menu.to(), still));
+            }
+        }
+        double start = keeps.getFirst().from, before = gone(lost, keeps.getFirst());
+        List<Keep> placed = new ArrayList<>();
+        long end = 0;
+        for (Keep old : keeps) {
+            Keep keep = old.copy();
+            double gone = gone(lost, old) - before;
+            // With time left to fill, a picture that seemed to be one too many isn't.
+            if (!placed.isEmpty()) {
+                for (double time : old.earlier) {
+                    if (Math.round((pace.game(start, time) - gone) / frame) < end) continue;
+                    keep.startAt(time);
+                    if (old.soundFrom != old.from) keep.soundFrom = old.soundFrom;
+                    break;
+                }
+            }
+            keep.place = pace.game(start, keep.from) - gone;
+            end = Math.round(keep.place / frame) + Math.round(pace.game(keep.from, keep.to) / frame);
+            atOneSpeed(keep, placed);
+        }
+        return placed;
+    }
+
+    /** Splits a piece wherever the game got slower or faster. */
+    private void atOneSpeed(Keep keep, List<Keep> parts) throws CutterException {
+        Keep now = keep;
+        now.speed = pace.speed(now.from);
+        for (Pace.Change change : pace.changes) {
+            if (change.at() <= now.from || change.at() >= now.to || change.speed() == now.speed) continue;
+            // The first frame that comes after it.
+            double at = now.from + Math.ceil((change.at() - now.from) / frame - 0.02) * frame;
+            if (at >= now.to - frame / 2) break;
+            Keep next = new Keep(at, now.to, at);
+            // The picture up at that moment can be older, if the recorder had nothing new.
+            List<Look> up = looker.looks(at + frame * 0.3, at + frame * 0.35);
+            if (!up.isEmpty()) next.firstFrame = Math.min(at, up.getFirst().time);
+            next.place = now.place + pace.game(now.from, at);
+            next.speed = change.speed();
+            // The sound isn't tied to whole frames.
+            next.soundFrom = change.at();
+            now.to = at;
+            if (at > now.from) {
+                parts.add(now);
+            } else {
+                next.seam = now.seam;
+                next.soundFrom = now.soundFrom;
+            }
+            now = next;
+        }
+        parts.add(now);
+    }
+
+    /** What was lost in front of {@code keep}. */
+    private double gone(List<Lost> lost, Keep keep) {
+        double sum = 0;
+        for (Lost one : lost) if (one.at <= keep.from + frame * 3) sum += one.time;
+        return sum;
+    }
+
     // ================================================================ the saves menu
 
     /**
@@ -510,7 +739,7 @@ final class Finder {
         List<Menu> menus = new ArrayList<>();
         for (Menu menu : all) {
             Menu last = menus.isEmpty() ? null : menus.getLast();
-            if (last != null && menu.from() < last.to() + least * 2) menus.set(menus.size() - 1, new Menu(last.from(), Math.max(last.to(), menu.to())));
+            if (last != null && menu.from() < last.to() + least * 2) menus.set(menus.size() - 1, new Menu(last.from(), Math.max(last.to(), menu.to()), Double.NaN));
             else menus.add(menu);
         }
         List<Keep> rest = new ArrayList<>();
@@ -519,7 +748,8 @@ final class Finder {
             boolean closed = true;
             for (int m = 0; m < menus.size(); m++) {
                 Menu menu = menus.get(m);
-                if (menu.from() >= now.to - least || menu.to() <= now.from + least) continue;
+                // With the menu still open at the end, even a single picture of it is too much.
+                if (menu.from() >= now.to - (menu.to() > now.to ? least / 5 : least) || menu.to() <= now.from + least) continue;
                 boolean before = menu.from() > now.from + least, after = menu.to() < now.to - least;
                 double next = m + 1 < menus.size() ? menus.get(m + 1).from() : NEVER;
                 Edges edges = edges(menu, before, after, now.from, Math.min(now.to, next));
@@ -530,7 +760,7 @@ final class Finder {
                 }
                 closed = after;
                 if (!after) break;
-                now.from = Math.min(Math.max(edges.from, now.from), now.to);
+                now.startAt(Math.min(Math.max(edges.from, now.from), now.to));
                 now.firstFrame = edges.firstFrame;
                 now.seam = null;
             }
@@ -583,13 +813,19 @@ final class Finder {
         } else if (before && ups.length > 0) {
             // The run ends here, so losing a frame is fine, but the menu must never show.
             double biggest = Arrays.stream(ups).mapToDouble(i -> opening(opening, opens, i, menu, NEVER)).max().orElse(0);
-            if (biggest > best) up = Arrays.stream(ups).filter(i -> opening(opening, opens, i, menu, NEVER) > biggest * 0.3).findFirst().orElse(-1);
+            if (biggest > best) up = Arrays.stream(ups).filter(i -> opening(opening, opens, i, menu, NEVER) > biggest * 0.3
+                    || opening.get(i).time > menu.from() + frame / 2 && opens[i] > biggest * 0.3).findFirst().orElse(-1);
         } else if (after && downs.length > 0) {
             // Nothing in a fast scene looks like the menu did, so it's whatever comes after the last picture that does.
             Look shown = closing.get(downs[0] - 1);
             double[] away = closing.subList(downs[0], closing.size()).stream().mapToDouble(look -> look.difference(shown)).sorted().toArray();
             double far = away[away.length / 2];
             if (far > best) for (int j : downs) if (closing.get(j).difference(shown) > far / 2 && closing.get(j - 1).difference(shown) <= far / 2) down = j;
+            if (down >= 0 && closing.get(down).time < menu.to() - frame) {
+                // Scrolling right before closing it looks like that too, but it still isn't gone then.
+                int early = down;
+                for (int j : downs) if (j > early && closing.get(j).time < menu.to() + frame * 2.5 && closes[j] > far / 2 && closes[j - 1] < closes[j] * 0.2) down = j;
+            }
         }
 
         // If it can't be told, the clock has to do. Better a frame too few than a glimpse of the menu.

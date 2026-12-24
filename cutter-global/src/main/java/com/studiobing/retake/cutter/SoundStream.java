@@ -17,11 +17,11 @@ import static org.bytedeco.ffmpeg.global.swresample.*;
  * Cutting a sound wave dead makes a click even when both sides are the same sound.
  */
 final class SoundStream implements AutoCloseable {
-    private static final double BLEND = 0.010;
+    private static final double BLEND = 0.010, SOFT_BLEND = 0.003;
     /** Some files round their times. Bits of sound closer together than this really belong right behind each other. */
     private static final double SLACK = 0.015;
 
-    private record Part(double from, int samples) {
+    private record Part(double from, int samples, double speed, boolean cut) {
     }
 
     final int rate, channels;
@@ -30,6 +30,8 @@ final class SoundStream implements AutoCloseable {
     private int part = -1, done;
     /** What the last piece would have gone on with. */
     private float[][] tail;
+    /** Only for slow motion. */
+    private Faster faster;
 
     private final SwrContext converter = new SwrContext(null);
     private final AVChannelLayout wanted = new AVChannelLayout();
@@ -49,10 +51,10 @@ final class SoundStream implements AutoCloseable {
         av_channel_layout_default(wanted, channels);
     }
 
-    /** @param length how long the piece is, and {@code at} where it goes, in seconds */
-    void add(double from, double length, double at) {
+    void add(Joiner.Sounding piece) {
         // Rounded from the start of the video, so the sound can't slowly run away from the picture.
-        parts.add(new Part(from, (int) (Math.round((at + length) * rate) - Math.round(at * rate))));
+        int samples = (int) (Math.round((piece.at() + piece.length()) * rate) - Math.round(piece.at() * rate));
+        parts.add(new Part(piece.from(), samples, piece.speed(), piece.cut()));
     }
 
     /** The next samples for each channel, or null at the end. Fewer than {@code count} only for the last ones. */
@@ -61,15 +63,16 @@ final class SoundStream implements AutoCloseable {
         int filled = 0;
         while (filled < count) {
             if (part < 0 || done >= parts.get(part).samples) {
-                tail = part < 0 ? new float[channels][0] : read((int) (BLEND * rate));
+                boolean soft = part + 1 < parts.size() && !parts.get(part + 1).cut;
+                tail = part < 0 ? new float[channels][0] : fetch((int) ((soft ? SOFT_BLEND : BLEND) * rate));
                 if (part + 1 >= parts.size()) break;
                 part++;
                 done = 0;
-                go(parts.get(part).from);
+                go(parts.get(part));
                 continue;
             }
             int take = Math.min(count - filled, parts.get(part).samples - done);
-            float[][] samples = read(take);
+            float[][] samples = fetch(take);
             int blending = tail[0].length;
             for (int c = 0; c < channels; c++) {
                 for (int i = done; i < Math.min(blending, done + take); i++) {
@@ -86,12 +89,22 @@ final class SoundStream implements AutoCloseable {
         return result;
     }
 
-    private void go(double from) {
-        position = Math.round(from * rate);
+    private void go(Part part) {
+        double from = part.from * rate;
+        faster = null;
+        position = Math.round(from);
+        if (part.speed != 1) {
+            position = (long) Math.floor(from) - Faster.reach(part.speed);
+            faster = new Faster(this::read, part.speed, from - position, channels);
+        }
         waiting = null;
         // A little early, because compressed sound needs a run-up to decode right.
-        media.seek(Math.max(0, from - 0.25));
+        media.seek(Math.max(0, (double) position / rate - 0.25));
         fromRate = 0;
+    }
+
+    private float[][] fetch(int count) throws CutterException {
+        return faster == null ? read(count) : faster.read(count);
     }
 
     /** Silent where the recording has no sound. */

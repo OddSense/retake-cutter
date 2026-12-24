@@ -15,6 +15,8 @@ work=$(mktemp -d -t retake-cutter)
 if [[ ! -x $tools/bin/jlink ]]; then echo "Get the Java kits first: packaging/kits.sh"; exit 1; fi
 python3 "$here/packaging/icon.py" "$work/icons" "$here/src/main/resources/com/studiobing/retake/cutter"
 (cd "$here" && JAVA_HOME=$tools ./gradlew gather -q)
+mine=("$here"/build/gathered/app/retake-cutter-*.jar)
+[[ ${#mine} == 1 && $mine == */retake-cutter-$version.jar ]] || { echo "Not only version $version got gathered: $mine"; exit 1; }
 
 settings() { # app folder
     print "[Application]"

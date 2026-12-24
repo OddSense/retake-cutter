@@ -215,7 +215,8 @@ final class Splicer implements AutoCloseable {
                 List<Stored> shown = new ArrayList<>(group);
                 shown.sort(Comparator.comparingDouble(s -> s.time));
                 end = shown.getLast().time;
-                for (Stored stored : shown) stored.slot = stored.hidden ? -1 : slot(stored.time);
+                List<Stored> seen = shown.stream().filter(s -> !s.hidden).toList();
+                for (int n = 0; n < seen.size(); n++) seen.get(n).slot = slot(seen.get(n).time, n + 1 < seen.size() ? seen.get(n + 1).time : upNext());
                 int copied = copyable(group, shown);
                 if (copied > 0) {
                     finishAnew();
@@ -236,18 +237,43 @@ final class Splicer implements AutoCloseable {
         if (firstSlot != 0) throw cantCopy("The first frame is missing");
     }
 
-    /** Which frame of the new video the next frame of the recording becomes, or -1 if it's not in there. */
-    private int slot(double time) {
+    /** When the first picture after this group comes up. */
+    private double upNext() {
+        if (waiting == null) return Double.POSITIVE_INFINITY;
+        return waiting.stream().filter(s -> !s.hidden).mapToDouble(s -> s.time).min().orElse(Double.POSITIVE_INFINITY);
+    }
+
+    /**
+     * Which frame of the new video the next frame of the recording becomes, or -1 if it's not in there.
+     *
+     * @param next when the one after it comes up
+     */
+    private int slot(double time, double next) {
         double frame = recording.frame;
         while (part < parts.size()) {
             Joiner.Part here = parts.get(part);
-            if (!begun && time <= here.keep().firstFrame - frame / 8) return -1;
+            Keep keep = here.keep();
+            if (!begun && time <= keep.firstFrame - frame / 8) return -1;
+            // Only the speed changes there, and the picture from before is still up.
+            boolean stays = part > 0 && keep.seam == null && keep.firstFrame < keep.from - frame / 2;
+            double end = keep.to - frame * 0.48;
+            if (keep.speed != 1 && time < end) {
+                // Whichever picture is nearest to the moment that each frame of the new video stands for. Most are nearest
+                // to none.
+                int slot = begun || stays ? nearest(here, time) : here.start();
+                begun = true;
+                if (next < end) return slot < Math.min(here.start() + here.frames(), nearest(here, next)) ? slot : -1;
+                if (slot < here.start() + here.frames()) return slot;
+                // Too late for this piece, but the next one may start out with it.
+                Joiner.Part after = part + 1 < parts.size() ? parts.get(part + 1) : null;
+                return after != null && after.keep().seam == null && next > after.keep().from + frame / 2 ? after.start() : -1;
+            }
             // The recorder's times wobble by a few milliseconds. On an even beat, every frame gets its own turn.
-            int slot = Math.max(lastSlot + 1, (int) Math.round((time - here.keep().from) / frame - 0.02));
-            if (slot < here.frames()) {
+            int slot = Math.max(lastSlot + 1, (int) Math.round((time - keep.from) / frame - 0.02));
+            if (keep.speed == 1 && slot < here.frames() && time < end) {
                 lastSlot = slot;
                 // The first one may have come up before the piece starts, but it's there from its first moment on.
-                if (!begun) slot = 0;
+                if (!begun && !stays) slot = 0;
                 begun = true;
                 return here.start() + slot;
             }
@@ -256,6 +282,12 @@ final class Splicer implements AutoCloseable {
             lastSlot = -1;
         }
         return -1;
+    }
+
+    /** The first frame of the new video that this picture could be nearest to. */
+    private int nearest(Joiner.Part part, double time) {
+        double frame = recording.frame, place = part.keep().place + (time - frame / 2 - part.keep().from) * part.keep().speed;
+        return Math.max(part.start(), (int) Math.ceil(place / frame - 1e-6));
     }
 
     /** How many frames of a group can be copied: as far as everything stored up to there is also shown by then. */

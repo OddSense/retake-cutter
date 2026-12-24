@@ -2,12 +2,29 @@ import AVFoundation
 
 /// A piece of the recording to keep, exact to the frame. Seconds, counted like the recording's own frames.
 struct Keep {
-    var from: Double
+    var from: Double { didSet { (soundFrom, earlier) = (from, []) } }
     var to: Double
     /// The frame on screen at `from` can be older than that if the recorder skipped frames while nothing moved.
     var firstFrame: Double
+    /// Where it belongs in the new video, going by the game's own clock. See `Finder.placed`.
+    var place = 0.0
+    /// Where its sound takes over. That's never missing, even if the first pictures are.
+    var soundFrom: Double
+    /// Pictures of the new take in front of `from`, that looked like the saved one all over again.
+    var earlier: [Double] = []
     /// How the cut in front of this piece looks, or nil for the first piece.
     var seam: Seam?
+    /// How fast the game was running, 1 being the usual.
+    var speed = 1.0
+
+    init(from: Double, to: Double, firstFrame: Double, seam: Seam? = nil) {
+        (self.from, self.to, self.firstFrame, self.seam, soundFrom) = (from, to, firstFrame, seam, from)
+    }
+
+    /// How long it is in the new video.
+    var length: Double { (to - from) * speed }
+    /// Which moment of the recording belongs to one of the new video.
+    func moment(_ time: Double) -> Double { min(max(from, from + (time - place) / speed), to) }
 }
 
 struct Seam {
@@ -23,6 +40,8 @@ struct Seam {
 final class Finder {
     private let recording: Recording
     private let looker: Looker
+    /// How fast the game was running, in the recording's own time.
+    var pace = Pace()
 
     init(_ recording: Recording) {
         self.recording = recording
@@ -34,12 +53,12 @@ final class Finder {
     /// The video file says roughly when it was made, but not to the frame. So this looks for the rewinds themselves:
     /// the picture jumps at each one, and what comes up is a picture from earlier in the video, exactly as long before
     /// as the notes say. Returns the shared clock's time at the video's zero.
-    func findStart(_ moments: [Moment], progress: @escaping (Double) -> Void) async throws -> Double {
-        let length = recording.end
+    func findStart(_ moments: [Moment], _ turns: [Turn], progress: @escaping (Double) -> Void) async throws -> Double {
+        let length = recording.end, guesses = await guesses()
         // The date is mostly right to within a second, so a short look around each rewind is enough. That only counts if
         // nearly all of them fit without a doubt. If not, it takes a longer look.
         for slack in [1.2, 4.0] {
-            for guess in await guesses() {
+            for guess in guesses {
                 let here = moments.map { $0.moved(by: -guess) }
                 let rewinds = here.filter { $0.kind == .rewind && $0.shown > 0 && $0.shown < length }
                 guard !rewinds.isEmpty else { continue }
@@ -61,10 +80,77 @@ final class Finder {
                 if let offset = Finder.bestOffset(pairs, looks, frame: recording.frameSeconds, within: slack - 0.2, strict: slack < 4) { return guess - offset }
             }
         }
+        // No rewinds, only slow motion.
+        for guess in guesses { if let offset = try offset(turns.map { $0.moved(by: -guess) }) { return guess - offset } }
         // The file's dates are no help, for example after sending it to another computer. Look through all of it.
+        guard moments.contains(where: { $0.kind == .rewind }) else { throw CutterError.noRewinds }
         let looks = try looker.looks(from: recording.start, to: recording.end, grid: Looker.coarse) { progress(0.5 + 0.5 * $0) }
         if let start = Finder.searchEverything(moments, looks, frame: recording.frameSeconds, length: length) { return start }
         throw CutterError.noRewinds
+    }
+
+    /// Finds the camera's noted turns in the picture, which moves the other way whenever the camera does. Returns how much
+    /// later everything is in the recording than `turns` say, or nil if nothing fits.
+    private func offset(_ turns: [Turn]) throws -> Double? {
+        let frame = recording.frameSeconds, reach = 4.0
+        // Only where the camera moved, and no more than it takes.
+        let turns = Finder.spread(turns.filter { $0.looks[0].time > -reach && $0.looks.last!.time < recording.end + reach && $0.turned > 2 }, 16)
+        let windows = Finder.merge(turns.map { ($0.looks[0].time - reach, $0.looks.last!.time + reach) })
+        guard !windows.isEmpty else { return nil }
+        looker.prepare(windows)
+        var moves: [(from: Double, to: Double, x: Double, y: Double)] = []
+        for window in windows {
+            let looks = try looker.looks(from: window.0, to: window.1)
+            for (one, two) in zip(looks, looks.dropFirst()) where two.time - one.time < frame * 1.5 {
+                let (x, y) = one.shift(to: two)
+                moves.append((one.time, two.time, x, y))
+            }
+        }
+        /// How far the camera had turned at a moment, or nil if it isn't noted.
+        func turned(_ time: Double, _ turn: Turn) -> (yaw: Double, pitch: Double)? {
+            let next = turn.looks.partitioningIndex { $0.time > time }
+            guard next > 0, next < turn.looks.count, turn.looks[next].time - turn.looks[next - 1].time < 0.1 else { return nil }
+            return (turn.looks[next - 1].yaw, turn.looks[next - 1].pitch)
+        }
+        /// How well what's seen fits what's noted. Every move counts at most as much as it was noted, so a flash or a
+        /// sudden jump can't drown out the rest.
+        func fit(_ offset: Double) -> Double {
+            var pairs: [(seen: (x: Double, y: Double), noted: (x: Double, y: Double))] = []
+            for turn in turns {
+                let from = moves.partitioningIndex { $0.from - offset >= turn.looks[0].time }
+                for move in moves[from...] {
+                    if move.to - offset > turn.looks.last!.time { break }
+                    guard let one = turned(move.from - offset, turn), let two = turned(move.to - offset, turn) else { continue }
+                    let x = one.yaw - two.yaw, y = one.pitch - two.pitch
+                    // Too far to be found again in the next picture.
+                    if abs(x) > 8 || abs(y) > 6 { continue }
+                    pairs.append(((move.x, move.y), (x, y)))
+                }
+            }
+            // How far the picture moves for one degree depends on the field of view.
+            let scales = pairs.filter { hypot($0.noted.x, $0.noted.y) > 0.2 }
+                .map { ($0.seen.x * $0.noted.x + $0.seen.y * $0.noted.y) / ($0.noted.x * $0.noted.x + $0.noted.y * $0.noted.y) }.sorted()
+            guard scales.count >= 12, scales[scales.count / 2] > 0.2 else { return 0 }
+            let scale = scales[scales.count / 2]
+            var sum = 0.0, most = 0.0
+            for (seen, noted) in pairs {
+                let x = noted.x * scale, y = noted.y * scale, weight = min(4, hypot(x, y))
+                sum += weight * 2 * (seen.x * x + seen.y * y) / (seen.x * seen.x + seen.y * seen.y + x * x + y * y + 0.02)
+                most += weight
+            }
+            return sum / most
+        }
+        let step = frame / 4, tries = (-Int(reach / step)...Int(reach / step)).map { (offset: Double($0) * step, fit: fit(Double($0) * step)) }
+        guard let best = tries.max(by: { $0.fit < $1.fit }), best.fit > 0.5 else { return nil }
+        let other = tries.filter { abs($0.offset - best.offset) > 0.4 }.map(\.fit).max() ?? 0
+        guard other < best.fit * 0.85 else { return nil }
+        // Anywhere within one of the game's frames fits just as well. What's noted is when it was made, and that's at the
+        // end of it.
+        let around = tries.filter { abs($0.offset - best.offset) < frame * 2 }
+        let least = best.fit - (best.fit - around.map(\.fit).min()!) * 0.02
+        let good = around.filter { $0.fit >= least }.map(\.offset)
+        let gaps = turns.flatMap { zip($0.looks.dropFirst(), $0.looks).map { $0.time - $1.time } }.sorted()
+        return (good.first! + good.last!) / 2 + min(frame, gaps[gaps.count / 2]) / 2
     }
 
     /// When the recording may have started, most trusted first.
@@ -329,6 +415,10 @@ final class Finder {
                         alreadyPast = true
                     }
                 }
+                if let resumed = save.resumed, before[last].time > resumed - frame / 2 {
+                    // The game was already going on again there, so that's a picture of the old take.
+                    last = runStart(max(0, before.partitioningIndex { $0.time > resumed - frame / 2 } - 1))
+                }
                 let sharp = last > 0 && Finder.moving(steps, last)
                 let shown = before[last].time
                 if save.time - shown <= frame * (sharp ? 4 : 1.5) {
@@ -388,7 +478,25 @@ final class Finder {
             var movement = [match.last > 0 ? before[match.last].difference(before[match.last - 1]) : 0]
             for i in next..<min(next + 3, after.count - 1) { movement.append(after[i + 1].difference(after[i])) }
             for i in max(1, match.last - 2)..<max(1, match.last) { movement.append(before[i].difference(before[i - 1])) }
-            keep.seam = Seam(jump: before[match.last].difference(after[next]), movement: movement.max() ?? 0)
+            var jump = before[match.last].difference(after[next])
+            // The recorder couldn't keep up and missed the first pictures of the new take. The game went on all the same,
+            // so something has to fill that time. Both takes start out from the same moment, so mostly the thrown away one
+            // gets closer to what comes next than a picture that just stays up.
+            let since = held ? rewind.clock - frame * 0.4 : rewind.shown + frame * 0.25
+            let earlier = after.indices.filter { after[$0].time > since + ($0 < up ? frame * 1.25 : 0) && after[$0].time < keep.from - frame / 2 }.map { after[$0].time }
+            let late = (earlier.first ?? keep.from) - rewind.time
+            if late > frame * 3, let save = pieces[n - 1].to {
+                keep.soundFrom = rewind.time + frame * 2.5
+                // Its own pause comes out later, like any other.
+                let on = save.resumed ?? save.time, until = pace.time(pace.game(rewind.time, rewind.time + late), after: on)
+                let old = try looker.looks(from: on, to: until)
+                if let last = old.last(where: { $0.time < until - frame * 0.5 }), last.time > before[match.last].time + frame / 2, last.difference(after[next]) < jump {
+                    keeps[keeps.count - 1].to = until
+                    jump = last.difference(after[next])
+                }
+            }
+            keep.earlier = earlier
+            keep.seam = Seam(jump: jump, movement: movement.max() ?? 0)
             keeps.append(keep)
         }
         // Stopping the recording right after a rewind leaves nothing behind it.
@@ -411,23 +519,98 @@ final class Finder {
         for keep in keeps {
             var now = keep
             for save in pauses where save.time > now.from + frame * 2 && save.resumed! < now.to - frame * 3 {
+                let gone = save.resumed! - save.time
                 let around = window(save)
                 let looks = try looker.looks(from: around.0, to: around.1), steps = Finder.jumps(looks)
                 let new = looks.indices.filter { $0 > 0 && steps[$0] > Finder.stillness(steps, $0) }
                 // The two pictures that the pause is between: next to each other, but further apart than usual.
                 let gaps = zip(new, new.dropFirst()).map { (last: looks[$0].time, next: looks[$1].time) }
                 func shared(_ gap: (last: Double, next: Double)) -> Double { min(gap.next, save.resumed! + frame) - max(gap.last, save.time - frame) }
-                guard let pause = gaps.max(by: { shared($0) < shared($1) }), pause.next - pause.last > frame * 1.5, shared(pause) > 0,
-                      pause.next - pause.last < save.resumed! - save.time + frame * 4, pause.last > now.from, pause.next < now.to else { continue }
                 var part = now
-                part.to = pause.last + frame
+                if let pause = gaps.max(by: { shared($0) < shared($1) }), pause.next - pause.last > frame * 1.5, shared(pause) > 0,
+                   pause.next - pause.last < gone + frame * 4, pause.last > now.from, pause.next < now.to {
+                    part.to = pause.last + frame
+                    now = Keep(from: pause.next, to: now.to, firstFrame: pause.next)
+                } else {
+                    // Nothing moves, so any of the frames will do.
+                    let next = looks.first { $0.time >= save.resumed! - frame / 2 }?.time ?? save.resumed!
+                    part.to = next - (gone > frame * 1.5 ? gone : 0)
+                    now = Keep(from: next, to: now.to, firstFrame: looks.last { $0.time <= next }?.time ?? next)
+                }
                 rest.append(part)
-                now = Keep(from: pause.next, to: now.to, firstFrame: pause.next, seam: nil)
             }
             rest.append(now)
         }
         for n in rest.indices.dropFirst() where rest[n].seam == nil { rest[n].seam = try seam(rest[n - 1], rest[n]) }
         return rest
+    }
+
+    // MARK: The game's clock
+
+    /// Gives every piece its place in the new video, going by the game's clock instead of by counting frames. The two
+    /// differ by a few milliseconds at every cut, and by more where the recorder missed something. That would add up,
+    /// and the shaking hunger bar shows how long the game has really been running for. In slow motion that clock was slow
+    /// too, so going by it is also what makes those parts as fast as they should be.
+    func placed(_ keeps: [Keep], _ pieces: [Piece], _ moments: [Moment], _ menus: [Menu]) -> [Keep] {
+        guard let first = keeps.first else { return keeps }
+        let frame = recording.frameSeconds
+        // Everything on the way through the final run that isn't in it, although the game's clock went on for it.
+        var lost: [(at: Double, time: Double)] = []
+        for (n, piece) in pieces.enumerated() {
+            if n > 0, let rewind = piece.from, let save = pieces[n - 1].to {
+                // Two steps, because what fills in for missing pictures comes from after the save.
+                let on = save.resumed ?? save.time
+                lost.append((on, pace.game(save.time, on)))
+                lost.append((rewind.time, pace.game(on, rewind.clock)))
+            }
+            let from = piece.from?.time ?? -.infinity, to = piece.to?.time ?? .infinity
+            for save in moments where save.kind == .save && save.time > from && save.time < to {
+                if let resumed = save.resumed { lost.append((resumed, pace.game(save.time, resumed))) }
+            }
+            for menu in menus where menu.from >= from && menu.to <= to {
+                // Older notes don't say how long it was, and then the pictures are the better clue.
+                let cut = zip(keeps, keeps.dropFirst()).first { $1.from > menu.to - frame * 4 && $0.to < menu.to + frame * 4 }
+                let seen = cut.map { $1.from - $0.to } ?? 0
+                lost.append((menu.to, menu.still ?? (seen > 0 && abs(seen - menu.to + menu.from) < 1 ? seen : menu.to - menu.from)))
+            }
+        }
+        func gone(_ keep: Keep) -> Double { lost.reduce(0) { $1.at <= keep.from + frame * 3 ? $0 + $1.time : $0 } }
+        var placed = keeps, end = 0
+        for (n, keep) in keeps.enumerated() {
+            func place(_ time: Double) -> Double { pace.game(first.from, time) - gone(keep) + gone(first) }
+            func slot(_ time: Double) -> Int { Int((place(time) / frame).rounded()) }
+            // With time left to fill, a picture that seemed to be one too many isn't.
+            if n > 0, let time = keep.earlier.first(where: { slot($0) >= end }) {
+                placed[n].from = time
+                placed[n].firstFrame = time
+                if keep.soundFrom != keep.from { placed[n].soundFrom = keep.soundFrom }
+            }
+            placed[n].place = place(placed[n].from)
+            end = slot(placed[n].from) + Int((pace.game(placed[n].from, keep.to) / frame).rounded())
+        }
+        return placed.flatMap(atOneSpeed)
+    }
+
+    /// Splits a piece wherever the game got slower or faster.
+    private func atOneSpeed(_ keep: Keep) -> [Keep] {
+        let frame = recording.frameSeconds
+        var parts: [Keep] = [], now = keep
+        now.speed = pace.speed(at: now.from)
+        for change in pace.changes where change.at > now.from && change.at < now.to {
+            // The first frame that comes after it.
+            let at = now.from + ((change.at - now.from) / frame - 0.02).rounded(.up) * frame
+            if at >= now.to - frame / 2 { break }
+            if change.speed == now.speed { continue }
+            var next = Keep(from: at, to: now.to, firstFrame: min(at, recording.onScreen(at + frame * 0.3)))
+            next.place = now.place + pace.game(now.from, at)
+            next.speed = change.speed
+            // The sound isn't tied to whole frames.
+            next.soundFrom = change.at
+            now.to = at
+            if at > now.from { parts.append(now) } else { (next.seam, next.soundFrom) = (now.seam, now.soundFrom) }
+            now = next
+        }
+        return parts + [now]
     }
 
     // MARK: The saves menu
@@ -445,7 +628,8 @@ final class Finder {
         var rest: [Keep] = []
         for (n, keep) in keeps.enumerated() {
             var now = keep, closed = true
-            for (m, menu) in menus.enumerated() where menu.from < now.to - least && menu.to > now.from + least {
+            // With the menu still open at the end, even a single picture of it is too much.
+            for (m, menu) in menus.enumerated() where menu.from < now.to - (menu.to > now.to ? least / 5 : least) && menu.to > now.from + least {
                 let before = menu.from > now.from + least, after = menu.to < now.to - least
                 let next = m + 1 < menus.count ? menus[m + 1].from : .infinity
                 let edges = try edges(of: menu, before: before, after: after, from: now.from, to: min(now.to, next))
@@ -504,11 +688,14 @@ final class Finder {
             }
         } else if before, let biggest = up.map({ opens($0) }).max(), biggest > best.score {
             // The run ends here, so losing a frame is fine, but the menu must never show.
-            best.up = up.first { opens($0) > biggest * 0.3 }
+            best.up = up.first { opens($0) > biggest * 0.3 || opening[$0].time > menu.from + frame / 2 && steps[0][$0] > biggest * 0.3 }
         } else if after, let first = down.first {
             // Nothing in a fast scene looks like the menu did, so it's whatever comes after the last picture that does.
-            let menu = closing[first - 1], away = closing[first...].map { $0.difference(menu) }.sorted()
-            if away[away.count / 2] > best.score { best.down = down.last { closing[$0].difference(menu) > away[away.count / 2] / 2 && closing[$0 - 1].difference(menu) <= away[away.count / 2] / 2 } }
+            let open = closing[first - 1], away = closing[first...].map { $0.difference(open) }.sorted()
+            if away[away.count / 2] > best.score { best.down = down.last { closing[$0].difference(open) > away[away.count / 2] / 2 && closing[$0 - 1].difference(open) <= away[away.count / 2] / 2 } }
+            // Scrolling right before closing it looks like that too, but it still isn't gone then.
+            if let i = best.down, closing[i].time < menu.to - frame,
+               let later = down.last(where: { $0 > i && closing[$0].time < menu.to + frame * 2.5 && steps[1][$0] > away[away.count / 2] / 2 && steps[1][$0 - 1] < steps[1][$0] * 0.2 }) { best.down = later }
         }
 
         // If it can't be told, the clock has to do. Better a frame too few than a glimpse of the menu.

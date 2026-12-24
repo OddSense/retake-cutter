@@ -12,7 +12,7 @@ final class PictureStream implements AutoCloseable {
     private boolean hasCurrent, hasUpcoming;
     private double upcomingTime;
     private Keep keep;
-    private int n;
+    private int start, n;
 
     PictureStream(Recording recording) throws CutterException {
         this.recording = recording;
@@ -21,8 +21,9 @@ final class PictureStream implements AutoCloseable {
         media.decode();
     }
 
-    void start(Keep keep) {
-        this.keep = keep;
+    void start(Joiner.Part part) {
+        keep = part.keep();
+        start = part.start();
         n = 0;
         hasCurrent = false;
         media.open(Math.max(recording.start, Math.min(keep.from, keep.firstFrame)), recording.start);
@@ -30,8 +31,11 @@ final class PictureStream implements AutoCloseable {
     }
 
     AVFrame next() throws CutterException {
-        // Half a frame of room, so a recorder that's a little early or late never makes one repeat or go missing.
-        double time = keep.from + (n++ + 0.5) * recording.frame;
+        // Half a frame of room, so a recorder that's a little early or late never makes one repeat or go missing. The last
+        // one may have to stay up for longer, but what comes after it in the recording never shows.
+        double moment = keep.speed == 1 ? keep.from + n * recording.frame : keep.moment((start + n) * recording.frame);
+        double time = Math.min(moment + recording.frame / 2, keep.to - recording.frame * 0.48);
+        n++;
         while (hasUpcoming && (upcomingTime <= time || !hasCurrent)) {
             AVFrame old = current;
             current = upcoming;

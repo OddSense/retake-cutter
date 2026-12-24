@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Makes fake recordings with a known right answer out of real 60 fps footage, cuts them, and checks every frame.
 #   Tests/test.sh footage.mp4 work-folder < list      where each line of the list is: name start seconds seed [options]
-# Options: tap hold quick still vfr low30 big cam nodate menu dark stall noted. See MakeTest.swift.
+# Options: tap hold quick still vfr low30 big cam nodate menu dark stall noted clock. See MakeTest.swift.
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"; footage="$1"; work="$2"; src="$here/../Sources"
 mkdir -p "$work/make" && cp "$here/MakeTest.swift" "$work/make/main.swift" && cp "$here/CLI.swift.txt" "$work/main.swift"
