@@ -104,23 +104,28 @@ struct DoneView: View {
         if result.startsLate {
             Text("Starts partway in, at a save from before the recording").font(.callout).foregroundStyle(.orange)
         }
-        ScrollView {
-            VStack(spacing: 0) {
-                ForEach(Array(result.cuts.enumerated()), id: \.offset) { n, cut in
-                    HStack {
-                        Text("Cut \(n + 1)")
-                        Spacer()
-                        Text(cut.clean ? "Clean" : "Worth a look").foregroundStyle(cut.clean ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
-                        Text(clock(cut.time)).monospacedDigit().frame(width: 64, alignment: .trailing)
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(result.cuts.enumerated()), id: \.offset) { n, cut in
+                        HStack {
+                            Text(verbatim: "Cut \(n + 1)\(cut.clean ? "" : "*")").foregroundStyle(cut.clean ? AnyShapeStyle(.primary) : AnyShapeStyle(.orange))
+                            Spacer()
+                            Text(clock(cut.time)).monospacedDigit()
+                        }
+                        .padding(.vertical, 6)
+                        if n + 1 < result.cuts.count { Divider() }
                     }
-                    .padding(.vertical, 6)
-                    if n + 1 < result.cuts.count { Divider() }
                 }
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
+            .frame(maxHeight: 150)
+            .fixedSize(horizontal: false, vertical: result.cuts.count <= 5)
+            // Below the list and not in it, so it's there without scrolling.
+            if result.cuts.contains(where: { !$0.clean }) {
+                Text(verbatim: "*May be imperfect").font(.callout).foregroundStyle(.orange).padding(.horizontal, 12)
+            }
         }
-        .frame(maxHeight: 150)
-        .fixedSize(horizontal: false, vertical: result.cuts.count <= 5)
         HStack {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([result.file]) }
             Button(transcript == nil ? "Save Transcript" : "Open Transcript", action: openTranscript)

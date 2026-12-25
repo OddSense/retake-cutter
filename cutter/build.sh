@@ -2,7 +2,7 @@
 # Builds Retake Cutter and puts it in Applications.
 set -e
 cd "$(dirname "$0")"
-version=1.7.0
+version=1.8.0
 # Not on the Desktop: iCloud tags files there, and a tagged app can't be signed.
 work=$(mktemp -d)
 app="$work/Retake Cutter.app"

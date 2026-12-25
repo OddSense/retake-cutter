@@ -139,21 +139,17 @@ final class View extends JPanel {
             at.gridx = 0;
             at.weightx = 1;
             at.anchor = GridBagConstraints.WEST;
-            list.add(new JLabel("Cut " + (n + 1)), at);
-            JLabel looks = clean ? quiet("Clean") : new JLabel("Worth a look");
-            if (!clean) looks.setForeground(warning());
+            JLabel name = new JLabel("Cut " + (n + 1) + (clean ? "" : "*"));
+            if (!clean) name.setForeground(warning());
+            list.add(name, at);
             at.gridx = 1;
             at.weightx = 0;
             at.anchor = GridBagConstraints.EAST;
-            list.add(looks, at);
-            JLabel time = new JLabel(clock(cut.time()), SwingConstants.RIGHT);
-            time.setPreferredSize(new Dimension(64, time.getPreferredSize().height));
-            at.gridx = 2;
-            list.add(time, at);
+            list.add(new JLabel(clock(cut.time())), at);
             if (n + 1 == cuts.size()) break;
             at.gridy = n * 2 + 1;
             at.gridx = 0;
-            at.gridwidth = 3;
+            at.gridwidth = 2;
             at.fill = GridBagConstraints.HORIZONTAL;
             Insets rows = at.insets;
             at.insets = new Insets(0, 0, 0, 0);
@@ -164,8 +160,19 @@ final class View extends JPanel {
         scroll.setBorder(null);
         scroll.getVerticalScrollBar().setUnitIncrement(12);
         scroll.setPreferredSize(new Dimension(TEXT + 30, Math.min(150, list.getPreferredSize().height)));
-        scroll.setMaximumSize(scroll.getPreferredSize());
-        return scroll;
+        // On a full page it may shrink this far. Without a limit it would lose all its height at once.
+        scroll.setMinimumSize(new Dimension(TEXT + 30, Math.min(118, list.getPreferredSize().height)));
+        JPanel all = new JPanel(new BorderLayout(0, 8));
+        all.add(scroll);
+        // Below the list and not in it, so it's there without scrolling.
+        if (cuts.stream().anyMatch(cut -> !cut.seam().looksClean())) {
+            JLabel note = new JLabel("*May be imperfect");
+            note.setForeground(warning());
+            note.setBorder(new EmptyBorder(0, 12, 0, 12));
+            all.add(note, BorderLayout.SOUTH);
+        }
+        all.setMaximumSize(all.getPreferredSize());
+        return all;
     }
 
     /** Replaces everything with these, one below the other. */
