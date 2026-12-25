@@ -7,7 +7,7 @@ here="$(cd "$(dirname "$0")" && pwd)"; footage="$1"; work="$2"; src="$here/../So
 mkdir -p "$work/make" && cp "$here/MakeTest.swift" "$work/make/main.swift" && cp "$here/CLI.swift.txt" "$work/main.swift"
 flags=(-O -swift-version 5 -enable-bare-slash-regex)
 swiftc $flags "$work/make/main.swift" "$here/Shared.swift" -o "$work/mktest" 2>/dev/null &
-swiftc $flags "$src"/{Takes,Look,Finder,Joiner,Splicer,Sound,Cutter,CommandLine}.swift "$work/main.swift" -o "$work/cut" &
+swiftc $flags "$src"/{Takes,Look,Finder,Joiner,Splicer,Sound,Cutter,Transcript,CommandLine}.swift "$work/main.swift" -o "$work/cut" &
 swiftc $flags -parse-as-library "$src"/{Takes,Look,Finder}.swift "$here/Cuts.swift" -o "$work/cuts" &
 swiftc $flags -parse-as-library "$src"/{Takes,Look,Finder,Joiner,Splicer,Sound}.swift "$here"/{Shared,Verify}.swift -o "$work/verify" 2>/dev/null &
 swiftc $flags -parse-as-library "$src"/{Takes,Look,Finder}.swift "$here/Runs.swift" -o "$work/runs" &

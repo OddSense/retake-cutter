@@ -12,6 +12,7 @@ import java.awt.desktop.QuitStrategy;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.File;
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.URL;
@@ -142,7 +143,7 @@ final class Window implements View.Actions {
                 e.printStackTrace(new PrintWriter(details));
                 String about = "Retake Cutter " + Window.class.getPackage().getImplementationVersion() + ", " + System.getProperty("os.name") + " "
                         + System.getProperty("os.version") + " " + System.getProperty("os.arch") + "\n" + details;
-                ending = () -> view.broken(e instanceof java.io.IOException ? e.getMessage() : "", about);
+                ending = () -> view.broken(e instanceof IOException ? e.getMessage() : "", about);
             }
             Runnable end = ending;
             SwingUtilities.invokeLater(() -> {
@@ -175,7 +176,22 @@ final class Window implements View.Actions {
 
     @Override
     public void play(Path video) {
-        Desk.play(video);
+        Desk.open(video);
+    }
+
+    @Override
+    public Path save(Cutter.Result result) {
+        try {
+            return Transcript.save(result);
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(frame, "Transcript couldn't be saved", "Retake Cutter", JOptionPane.PLAIN_MESSAGE);
+            return null;
+        }
+    }
+
+    @Override
+    public void read(Path transcript) {
+        Desk.open(transcript);
     }
 
     @Override

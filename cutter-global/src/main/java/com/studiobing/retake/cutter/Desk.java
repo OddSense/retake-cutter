@@ -23,7 +23,8 @@ final class Desk {
                 || ask("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme").toLowerCase().contains("dark");
     }
 
-    static void play(Path file) {
+    /** With whatever the system opens files like this one with. */
+    static void open(Path file) {
         if (MAC) start("open", file.toString());
         else if (WINDOWS) start("rundll32", "url.dll,FileProtocolHandler", file.toString());
         else start("xdg-open", file.toString());

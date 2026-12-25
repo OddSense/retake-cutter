@@ -10,7 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Starts the window, or does the job without one: {@code --cut recording.mkv [--notes folder] [--output file] [--plan]}. */
+/** Starts the window, or does the job without one: {@code --cut recording.mkv [--notes folder] [--output file] [--plan] [--transcript]}. */
 public final class Main {
     public static void main(String[] arguments) {
         List<String> given = List.of(arguments);
@@ -44,6 +44,7 @@ public final class Main {
             summary.put("recorded", result.recorded());
             summary.put("start", result.start());
             summary.put("startsLate", result.startsLate());
+            if (given.contains("--transcript")) summary.put("transcript", Transcript.save(result).toString());
             summary.put("took", (System.nanoTime() - began) / 1e9);
             out.println(new GsonBuilder().disableHtmlEscaping().create().toJson(summary));
             return 0;

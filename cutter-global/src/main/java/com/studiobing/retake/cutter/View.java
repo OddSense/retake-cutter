@@ -13,6 +13,7 @@ import java.awt.dnd.DropTargetDropEvent;
 import java.awt.dnd.DropTargetEvent;
 import java.io.File;
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +31,11 @@ final class View extends JPanel {
         void play(Path video);
 
         void show(Path video);
+
+        /** Saves the transcript. Returns where, or null if that didn't work. */
+        Path save(Cutter.Result result);
+
+        void read(Path transcript);
 
         void copy(String details);
     }
@@ -95,9 +101,28 @@ final class View extends JPanel {
         JButton another = button("Choose Another…", actions::choose);
         another.putClientProperty("JButton.buttonType", "borderless");
         another.setForeground(UIManager.getColor("Component.linkColor"));
-        parts.addAll(List.of(gap(16), row(button(Desk.MAC ? "Show in Finder" : "Show in Folder", () -> actions.show(result.file())), play), gap(6), another));
+        parts.addAll(List.of(gap(16), row(button(Desk.MAC ? "Show in Finder" : "Show in Folder", () -> actions.show(result.file())), transcript(result), play), gap(6), another));
         page(parts.toArray(Component[]::new));
         if (getRootPane() != null) getRootPane().setDefaultButton(play);
+    }
+
+    /** Saves it, and opens it from then on. */
+    private JButton transcript(Cutter.Result result) {
+        JButton button = new JButton("Open Transcript");
+        Dimension opens = button.getPreferredSize();
+        button.setText("Save Transcript");
+        Dimension saves = button.getPreferredSize();
+        button.setPreferredSize(new Dimension(Math.max(opens.width, saves.width), saves.height));
+        Path[] saved = {null};
+        button.addActionListener(e -> {
+            if (saved[0] != null && Files.exists(saved[0])) {
+                actions.read(saved[0]);
+                return;
+            }
+            saved[0] = actions.save(result);
+            button.setText(saved[0] == null ? "Save Transcript" : "Open Transcript");
+        });
+        return button;
     }
 
     private JComponent cuts(List<Cutter.Cut> cuts) {

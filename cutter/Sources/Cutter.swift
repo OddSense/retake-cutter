@@ -10,12 +10,14 @@ struct Cutter {
     }
 
     struct Result {
-        let file: URL
+        let recording: URL, file: URL
         let length: Double, recorded: Double
         let cuts: [Cut]
         /// The run goes back to a save from before the recording, so it starts partway in.
         let startsLate: Bool
         let keeps: [Keep]
+        /// What really made it into the video, and where each one starts in there, in seconds.
+        let parts: [(keep: Keep, at: Double)]
         /// The shared clock's time at the recording's zero.
         let start: Double
     }
@@ -58,8 +60,8 @@ struct Cutter {
         }
 
         let cuts = joiner.starts.compactMap { keep, time in keep.seam.map { Cut(time: time, clean: $0.looksClean, seam: $0) } }
-        return Result(file: result, length: joiner.length, recorded: recording.end - recording.start, cuts: cuts,
-                      startsLate: pieces.first?.from != nil, keeps: keeps, start: start)
+        return Result(recording: file, file: result, length: joiner.length, recorded: recording.end - recording.start, cuts: cuts,
+                      startsLate: pieces.first?.from != nil, keeps: keeps, parts: joiner.starts.map { (keep: $0, at: $1) }, start: start)
     }
 
     /// Next to the recording, and never over a file that's already there.

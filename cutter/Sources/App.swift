@@ -94,6 +94,7 @@ struct CutterView: View {
 
 struct DoneView: View {
     let result: Cutter.Result
+    @State private var transcript: URL?
 
     var body: some View {
         VStack(spacing: 4) {
@@ -122,8 +123,17 @@ struct DoneView: View {
         .fixedSize(horizontal: false, vertical: result.cuts.count <= 5)
         HStack {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([result.file]) }
+            Button(transcript == nil ? "Save Transcript" : "Open Transcript", action: openTranscript)
             Button("Play") { NSWorkspace.shared.open(result.file) }.keyboardShortcut(.defaultAction)
         }
+    }
+
+    private func openTranscript() {
+        if let transcript, FileManager.default.fileExists(atPath: transcript.path) {
+            NSWorkspace.shared.open(transcript)
+            return
+        }
+        do { transcript = try Transcript.save(result) } catch { NSAlert(error: error).runModal() }
     }
 
     private func clock(_ time: Double) -> String {

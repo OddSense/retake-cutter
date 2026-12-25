@@ -86,6 +86,10 @@ final class Joiner {
         return parts.stream().filter(part -> part.keep.seam != null).map(part -> new Cutter.Cut(part.start * recording.frame, part.keep.seam)).toList();
     }
 
+    List<Cutter.Placed> placed() {
+        return parts.stream().map(part -> new Cutter.Placed(part.keep, part.start * recording.frame)).toList();
+    }
+
     void write(Path to, boolean mov, DoubleConsumer progress) throws CutterException {
         if (total == 0) throw CutterException.failed("There's nothing left to keep.");
         try {
