@@ -31,7 +31,7 @@ final class Cutter {
      * @param parts      what really made it into the video
      * @param start      the shared clock's time at the recording's zero
      */
-    record Result(Path recording, Path file, double length, double recorded, List<Cut> cuts, boolean startsLate, List<Keep> keeps, List<Placed> parts, double start) {
+    record Result(Path file, double length, double recorded, List<Cut> cuts, boolean startsLate, List<Keep> keeps, List<Placed> parts, double start) {
     }
 
     /** Thrown out of the middle of the work when the window gets closed. */
@@ -115,7 +115,7 @@ final class Cutter {
             }
         }
 
-        return new Result(file, result, joiner.length(), recording.end - recording.start, joiner.cuts(), pieces.getFirst().from() != null, keeps, joiner.placed(), start);
+        return new Result(result, joiner.length(), recording.end - recording.start, joiner.cuts(), pieces.getFirst().from() != null, keeps, joiner.placed(), start);
     }
 
     private static DoubleConsumer part(Progress progress, Step step, double from, double size) {
